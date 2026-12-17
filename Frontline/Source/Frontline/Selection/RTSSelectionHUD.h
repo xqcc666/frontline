@@ -6,9 +6,11 @@
 class AHUD;
 class APlayerController;
 
-// Canvas-only presentation. No input hitboxes, assets, or persistent selection state.
+// Canvas presentation; the controller owns input and selection state.
 namespace RTSSelectionHUD
 {
+	enum class EMapHit : uint8 { Outside, Frame, Ground };
+	EMapHit HitTacticalMap(const APlayerController& Player, const FVector2D& Cursor, FVector2D* OutWorld = nullptr);
 	void DrawRing(AHUD& HUD, const APlayerController& Player, const AActor& Actor);
 	void DrawMarquee(AHUD& HUD, const FBox2D& Box);
 	void DrawCount(AHUD& HUD, int32 Groups, int32 Members, int32 Height);

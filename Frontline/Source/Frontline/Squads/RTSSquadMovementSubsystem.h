@@ -82,6 +82,9 @@ public:
 	FRTSSquadFeedback SubmitOrder(FName Group, const FRTSSquadOrder& Order);
 	TArray<FRTSSquadFeedback> SubmitOrders(TConstArrayView<FName> Groups, const FRTSSquadOrder& Order);
 	FRTSSquadFeedback CancelOrder(FName Group, uint64 Sequence);
+	// Terminal settlement: stop every group's active order (including protected retreat), clear pending/standby and reject new orders.
+	void LockForTerminal();
+	bool IsTerminalLocked() const;
 	bool IsRetreating(FName Group) const;
 	bool IsRetreating() const;
 	void SetSquadSpeedScale(FName Group, float Scale);

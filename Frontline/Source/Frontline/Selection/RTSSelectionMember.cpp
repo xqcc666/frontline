@@ -11,6 +11,15 @@ namespace
 {
 	const FName ColorParameter(TEXT("Color"));
 	constexpr double AnchorHeight = 180.0;
+	const FName FogHiddenVisTag(TEXT("RTSFogHiddenVis"));
+	const FName FogHiddenShadowTag(TEXT("RTSFogHiddenShadow"));
+	const FName FogClickHiddenTag(TEXT("RTSFogClickHidden"));
+	const TCHAR* const FogClickOrigPrefix = TEXT("RTSFogClickOrig");
+
+	UCapsuleComponent* FindClickCapsule(const ARTSSelectionMember& Member)
+	{
+		return Member.FindComponentByClass<UCapsuleComponent>();
+	}
 }
 
 ARTSSelectionMember::ARTSSelectionMember()
@@ -112,6 +121,137 @@ bool ARTSSelectionMember::InitializeCombatMember(FName InMemberKey, FName InGrou
 	bCombatMember = true;
 	bCombatAlive = true;
 	return true;
+}
+
+void ARTSSelectionMember::SetCombatFogHidden(bool bHide)
+{
+	if (!bCombatMember)
+	{
+		return;
+	}
+	TArray<UStaticMeshComponent*> Meshes;
+	GetComponents<UStaticMeshComponent>(Meshes);
+	UCapsuleComponent* Click = FindClickCapsule(*this);
+	if (bHide)
+	{
+		for (UStaticMeshComponent* Mesh : Meshes)
+		{
+			if (!Mesh)
+			{
+				continue;
+			}
+			// Only change parts that were visible/casting so original rules are kept for the rest.
+			if (Mesh->IsVisible() && !Mesh->ComponentTags.Contains(FogHiddenVisTag))
+			{
+				Mesh->ComponentTags.AddUnique(FogHiddenVisTag);
+				Mesh->SetVisibility(false, false);
+			}
+			if (Mesh->CastShadow && !Mesh->ComponentTags.Contains(FogHiddenShadowTag))
+			{
+				Mesh->ComponentTags.AddUnique(FogHiddenShadowTag);
+				Mesh->SetCastShadow(false);
+			}
+		}
+		if (Click && !Click->ComponentTags.Contains(FogClickHiddenTag))
+		{
+			const ECollisionResponse Original = Click->GetCollisionResponseToChannel(ECC_Visibility);
+			if (Original != ECR_Ignore)
+			{
+				Click->ComponentTags.AddUnique(FogClickHiddenTag);
+				Click->ComponentTags.AddUnique(FName(*FString::Printf(TEXT("%s%d"), FogClickOrigPrefix, int32(Original))));
+				Click->SetCollisionResponseToChannel(ECC_Visibility, ECR_Ignore);
+			}
+		}
+	}
+	else
+	{
+		for (UStaticMeshComponent* Mesh : Meshes)
+		{
+			if (!Mesh)
+			{
+				continue;
+			}
+			if (Mesh->ComponentTags.Contains(FogHiddenVisTag))
+			{
+				Mesh->ComponentTags.Remove(FogHiddenVisTag);
+				Mesh->SetVisibility(true, false);
+			}
+			if (Mesh->ComponentTags.Contains(FogHiddenShadowTag))
+			{
+				Mesh->ComponentTags.Remove(FogHiddenShadowTag);
+				Mesh->SetCastShadow(true);
+			}
+		}
+		if (Click && Click->ComponentTags.Contains(FogClickHiddenTag))
+		{
+			ECollisionResponse Original = ECR_Block;
+			const FString Prefix(FogClickOrigPrefix);
+			for (const FName& Tag : Click->ComponentTags)
+			{
+				const FString TagText = Tag.ToString();
+				if (TagText.StartsWith(Prefix))
+				{
+					Original = static_cast<ECollisionResponse>(FCString::Atoi(*TagText.Mid(Prefix.Len())));
+					break;
+				}
+			}
+			Click->SetCollisionResponseToChannel(ECC_Visibility, Original);
+			Click->ComponentTags.Remove(FogClickHiddenTag);
+			Click->ComponentTags.RemoveAll([Prefix](const FName& Tag)
+			{
+				return Tag.ToString().StartsWith(Prefix);
+			});
+		}
+	}
+}
+
+bool ARTSSelectionMember::IsCombatFogHidden() const
+{
+	const UCapsuleComponent* Click = FindClickCapsule(*this);
+	return Click && Click->ComponentTags.Contains(FogClickHiddenTag);
+}
+
+int32 ARTSSelectionMember::GetVisualPartCount() const
+{
+	TArray<UStaticMeshComponent*> Meshes;
+	GetComponents<UStaticMeshComponent>(Meshes);
+	return Meshes.Num();
+}
+
+int32 ARTSSelectionMember::GetVisibleVisualPartCount() const
+{
+	TArray<UStaticMeshComponent*> Meshes;
+	GetComponents<UStaticMeshComponent>(Meshes);
+	int32 Count = 0;
+	for (const UStaticMeshComponent* Mesh : Meshes)
+	{
+		if (Mesh && Mesh->IsVisible())
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+int32 ARTSSelectionMember::GetShadowCastingPartCount() const
+{
+	TArray<UStaticMeshComponent*> Meshes;
+	GetComponents<UStaticMeshComponent>(Meshes);
+	int32 Count = 0;
+	for (const UStaticMeshComponent* Mesh : Meshes)
+	{
+		if (Mesh && Mesh->CastShadow)
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+bool ARTSSelectionMember::IsClickVisibilityBlocked() const
+{
+	const UCapsuleComponent* Click = FindClickCapsule(*this);
+	return Click && Click->GetCollisionResponseToChannel(ECC_Visibility) == ECR_Block;
 }
 
 void ARTSSelectionMember::SetCombatAlive(bool bAlive)

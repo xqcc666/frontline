@@ -16,6 +16,7 @@ public:
 	ARTSCameraPawn();
 	void UpdateCameraInput(float DeltaSeconds, FVector2D PanAxis, FVector2D DragDelta, float WheelSteps);
 	void ResetCameraInput();
+	void FocusTacticalMap(FVector2D GroundPoint);
 	void LogCameraState(const TCHAR* Context) const;
 
 protected:

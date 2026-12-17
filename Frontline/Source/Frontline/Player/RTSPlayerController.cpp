@@ -8,6 +8,7 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Kismet/GameplayStatics.h"
 #include "HAL/PlatformTime.h"
 #include "../Combat/RTSCombatSimulation.h"
 #include "../Selection/RTSSelectable.h"
@@ -26,10 +27,35 @@ namespace
 {
 	constexpr double MarqueeThreshold = 6.0;
 	constexpr double AttackMoveTapMaxSeconds = 0.55;
+	bool GCampaignScreenMessagesSuppressed = false;
+	bool GCampaignScreenMessagesPrevDisplay = true;
+
+	void SetCampaignScreenMessagesSuppressed(bool bSuppress)
+	{
+		if (!GEngine)
+		{
+			return;
+		}
+		if (bSuppress && !GCampaignScreenMessagesSuppressed)
+		{
+			GCampaignScreenMessagesPrevDisplay = GEngine->bEnableOnScreenDebugMessagesDisplay != 0;
+			GEngine->bEnableOnScreenDebugMessagesDisplay = 0;
+			GCampaignScreenMessagesSuppressed = true;
+		}
+		else if (!bSuppress && GCampaignScreenMessagesSuppressed)
+		{
+			GEngine->bEnableOnScreenDebugMessagesDisplay = GCampaignScreenMessagesPrevDisplay ? 1 : 0;
+			GCampaignScreenMessagesSuppressed = false;
+		}
+	}
 
 	IRTSSelectable* Eligible(AActor* Actor)
 	{
 		if (!IsValid(Actor) || Actor->IsHidden() || Actor->IsActorBeingDestroyed())
+		{
+			return nullptr;
+		}
+		if (const ARTSSelectionMember* CombatMember = Cast<ARTSSelectionMember>(Actor); CombatMember && CombatMember->IsCombatFogHidden())
 		{
 			return nullptr;
 		}
@@ -201,6 +227,7 @@ void ARTSPlayerController::BeginPlay()
 
 void ARTSPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	SetCampaignScreenMessagesSuppressed(false);
 	AHUD::OnHUDPostRender.RemoveAll(this);
 	CancelSelectionGesture();
 	for (const TWeakObjectPtr<AActor>& Weak : SelectedActors)
@@ -232,11 +259,14 @@ void ARTSPlayerController::SetupInputComponent()
 	InputComponent->BindKey(EKeys::MouseScrollDown, IE_Pressed, this, &ARTSPlayerController::ZoomOut);
 	// Leave Escape to the editor's default Stop PIE shortcut.
 	InputComponent->BindKey(EKeys::P, IE_Pressed, this, &ARTSPlayerController::ToggleCameraPause).bExecuteWhenPaused = true;
+	// Enter confirms the campaign briefing and reopens this level after settlement. Alt+Enter stays with the editor.
+	InputComponent->BindKey(EKeys::Enter, IE_Pressed, this, &ARTSPlayerController::OnEnterPressed).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::F, IE_Pressed, this, &ARTSPlayerController::CycleFormation).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::X, IE_Pressed, this, &ARTSPlayerController::StopSelectedOrders).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::C, IE_Pressed, this, &ARTSPlayerController::OrderSelectedCover).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::R, IE_Pressed, this, &ARTSPlayerController::OrderSelectedRetreat).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::H, IE_Pressed, this, &ARTSPlayerController::OnHoldPositionPressed).bExecuteWhenPaused = true;
+	InputComponent->BindKey(EKeys::B, IE_Pressed, this, &ARTSPlayerController::OnGarrisonTogglePressed).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &ARTSPlayerController::CycleFriendlySquad).bExecuteWhenPaused = true;
 	for (const FKey& Key : {EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine})
 	{
@@ -248,6 +278,15 @@ void ARTSPlayerController::ProcessPlayerInput(float DeltaTime, bool bGamePaused)
 {
 	SyncPauseState();
 	if (bGamePaused) { CancelSelectionGesture(); }
+	const bool bCampaignBlocked = IsCampaignInputBlocked();
+	if (bCampaignBlocked != bCampaignInputBlockedLast)
+	{
+		bCampaignInputBlockedLast = bCampaignBlocked;
+		if (bCampaignBlocked)
+		{
+			ClearCameraIntent();
+		}
+	}
 	Super::ProcessPlayerInput(DeltaTime, bGamePaused);
 	SyncPauseState();
 	UpdateSelectionGesture();
@@ -283,7 +322,7 @@ void ARTSPlayerController::ProcessPlayerInput(float DeltaTime, bool bGamePaused)
 		}
 	}
 
-	if (ARTSCameraPawn* CameraPawn = Cast<ARTSCameraPawn>(GetPawn()); IsValid(CameraPawn) && !bGamePaused && !IsPaused())
+	if (ARTSCameraPawn* CameraPawn = Cast<ARTSCameraPawn>(GetPawn()); IsValid(CameraPawn) && !bGamePaused && !IsPaused() && !bCampaignBlocked)
 	{
 		FVector2D PanAxis(
 			int32((HeldMoveKeys & ForwardBit) != 0) - int32((HeldMoveKeys & BackBit) != 0),
@@ -301,6 +340,10 @@ void ARTSPlayerController::ProcessPlayerInput(float DeltaTime, bool bGamePaused)
 
 void ARTSPlayerController::OnMovePressed(FKey Key)
 {
+	if (IsCampaignInputBlocked())
+	{
+		return;
+	}
 	if (!IsPaused())
 	{
 		if (Key == EKeys::A && !bAKeyDown)
@@ -323,6 +366,10 @@ void ARTSPlayerController::OnMoveReleased(FKey Key)
 
 void ARTSPlayerController::StartDrag()
 {
+	if (IsCampaignInputBlocked())
+	{
+		return;
+	}
 	if (!IsPaused())
 	{
 		CancelSelectionGesture();
@@ -351,16 +398,20 @@ void ARTSPlayerController::ReadDragY(float Value)
 
 void ARTSPlayerController::ZoomIn()
 {
-	if (!IsPaused()) { WheelSteps += 1.0f; }
+	if (!IsCampaignInputBlocked() && !IsPaused()) { WheelSteps += 1.0f; }
 }
 
 void ARTSPlayerController::ZoomOut()
 {
-	if (!IsPaused()) { WheelSteps -= 1.0f; }
+	if (!IsCampaignInputBlocked() && !IsPaused()) { WheelSteps -= 1.0f; }
 }
 
 void ARTSPlayerController::ToggleCameraPause()
 {
+	if (IsCampaignInputBlocked())
+	{
+		return;
+	}
 	SetPause(!IsPaused());
 	SyncPauseState();
 }
@@ -390,15 +441,32 @@ void ARTSPlayerController::DrawPauseNotice(AHUD* HUD, UCanvas* /*DebugCanvas*/) 
 	{
 		return;
 	}
-	DrawSelection(*HUD);
-	DrawOrderHUD(*HUD);
-	DrawTacticalHUD(*HUD);
+	bool bCampaignOverlayOnly = false;
+	bool bCampaignActive = false;
+	if (const UWorld* World = GetWorld())
+	{
+		if (const URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>(); Simulation && Simulation->IsScenarioStarted())
+		{
+			const FRTSCombatSnapshot Snapshot = Simulation->GetSnapshot();
+			bCampaignActive = Snapshot.bCampaignEnabled;
+			bCampaignOverlayOnly = Snapshot.bCampaignEnabled
+				&& (Snapshot.bCampaignBriefing || Snapshot.CampaignPhase == ERTSCampaignPhase::Briefing || Snapshot.CampaignPhase == ERTSCampaignPhase::Resolved);
+		}
+	}
+	SetCampaignScreenMessagesSuppressed(bCampaignActive);
 	TArray<FName> SelectedCombatGroups;
-	CollectSelectedCombatGroups(SelectedCombatGroups);
-	DrawCombatOverlay(*this, *HUD, SelectedCombatGroups);
 	int32 Width = 0, Height = 0;
 	GetViewportSize(Width, Height);
-	RTSSelectionHUD::DrawOrderQueueHUD(*HUD, *this, SelectedCombatGroups, Width, Height);
+	if (!bCampaignOverlayOnly)
+	{
+		DrawSelection(*HUD);
+		DrawOrderHUD(*HUD);
+		DrawTacticalHUD(*HUD);
+		CollectSelectedCombatGroups(SelectedCombatGroups);
+		// Publish this frame's queue bounds before laying out the map.
+		RTSSelectionHUD::DrawOrderQueueHUD(*HUD, *this, SelectedCombatGroups, Width, Height);
+	}
+	DrawCombatOverlay(*this, *HUD, SelectedCombatGroups);
 	if (!IsPaused())
 	{
 		return;
@@ -431,6 +499,81 @@ void ARTSPlayerController::FlushPressedKeys()
 	ClearCameraIntent();
 }
 
+bool ARTSPlayerController::IsCampaignInputBlocked() const
+{
+	const UWorld* World = GetWorld();
+	const URTSCombatSimulation* Simulation = World ? World->GetSubsystem<URTSCombatSimulation>() : nullptr;
+	if (!Simulation || !Simulation->IsScenarioStarted())
+	{
+		return false;
+	}
+	const FRTSCombatSnapshot Snapshot = Simulation->GetSnapshot();
+	if (!Snapshot.bCampaignEnabled)
+	{
+		return false;
+	}
+	return Snapshot.bCampaignBriefing || Snapshot.CampaignPhase == ERTSCampaignPhase::Briefing
+		|| Snapshot.CampaignPhase == ERTSCampaignPhase::Resolved || Snapshot.Outcome != ERTSCombatOutcome::Ongoing;
+}
+
+void ARTSPlayerController::OnEnterPressed()
+{
+	// Alt+Enter belongs to the editor/window shortcut and is never consumed here.
+	if (IsInputKeyDown(EKeys::LeftAlt) || IsInputKeyDown(EKeys::RightAlt))
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (!Simulation || !Simulation->IsScenarioStarted())
+	{
+		return;
+	}
+	const FRTSCombatSnapshot Snapshot = Simulation->GetSnapshot();
+	if (!Snapshot.bCampaignEnabled)
+	{
+		return;
+	}
+	if (Snapshot.bCampaignBriefing || Snapshot.CampaignPhase == ERTSCampaignPhase::Briefing)
+	{
+		if (Simulation->IsCampaignBriefingFrozen())
+		{
+			Simulation->ConfirmBriefing();
+		}
+		return;
+	}
+	if (Snapshot.CampaignPhase == ERTSCampaignPhase::Resolved || Snapshot.Outcome != ERTSCombatOutcome::Ongoing)
+	{
+		RestartCampaignLevel();
+	}
+}
+
+void ARTSPlayerController::RestartCampaignLevel()
+{
+	if (bCampaignRestartPending)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+	const FString MapPackage = UWorld::RemovePIEPrefix(World->GetOutermost()->GetName());
+	if (MapPackage.IsEmpty())
+	{
+		return;
+	}
+	bCampaignRestartPending = true;
+	CancelSelectionGesture();
+	ClearCameraIntent();
+	UGameplayStatics::OpenLevel(this, FName(*MapPackage), true);
+}
+
 void ARTSPlayerController::ClearCameraIntent()
 {
 	CancelSelectionGesture();
@@ -460,6 +603,7 @@ FVector2D ARTSPlayerController::GetEdgePan()
 	GetViewportSize(Width, Height);
 	if (Width <= 0 || Height <= 0 || X < 0 || X >= Width || Y < 0 || Y >= Height) { return FVector2D::ZeroVector; }
 
+	if (RTSSelectionHUD::HitTacticalMap(*this, FVector2D(X, Y)) != RTSSelectionHUD::EMapHit::Outside) { return FVector2D::ZeroVector; }
 	const float Margin = FMath::Min(EdgePanPixels, 0.25f * FMath::Min(Width, Height));
 	const FVector2D Axis(Y < Margin ? 1.0 : (Y >= Height - Margin ? -1.0 : 0.0),
 		X < Margin ? -1.0 : (X >= Width - Margin ? 1.0 : 0.0));
@@ -483,14 +627,29 @@ bool ARTSPlayerController::ReadSelectionCursor(FVector2D& Position) const
 
 void ARTSPlayerController::StartSelectionGesture()
 {
-	if (bAttackMovePending)
+	if (IsCampaignInputBlocked())
 	{
-		CancelSelectionGesture();
-		IssueAttackMoveOrder();
 		return;
 	}
 	CancelSelectionGesture();
-	bSelecting = !IsPaused() && !bDragging && ReadSelectionCursor(SelectionStart);
+	if (IsPaused() || bDragging || !ReadSelectionCursor(SelectionStart)) { return; }
+	FVector2D Ground;
+	const auto MapHit = RTSSelectionHUD::HitTacticalMap(*this, SelectionStart, &Ground);
+	if (MapHit == RTSSelectionHUD::EMapHit::Frame) { return; }
+	if (bAttackMovePending)
+	{
+		IssueAttackMoveOrder();
+		return;
+	}
+	if (MapHit == RTSSelectionHUD::EMapHit::Ground)
+	{
+		if (ARTSCameraPawn* CameraPawn = Cast<ARTSCameraPawn>(GetPawn()); IsValid(CameraPawn))
+		{
+			CameraPawn->FocusTacticalMap(Ground);
+		}
+		return;
+	}
+	bSelecting = true;
 	SelectionEnd = SelectionStart;
 }
 
@@ -504,7 +663,8 @@ void ARTSPlayerController::UpdateSelectionGesture()
 {
 	if (bSelecting)
 	{
-		if (IsPaused() || !ReadSelectionCursor(SelectionEnd))
+		if (IsPaused() || !ReadSelectionCursor(SelectionEnd)
+			|| RTSSelectionHUD::HitTacticalMap(*this, SelectionEnd) != RTSSelectionHUD::EMapHit::Outside)
 		{
 			CancelSelectionGesture();
 			return;
@@ -538,7 +698,8 @@ void ARTSPlayerController::FinishSelectionGesture()
 			FVector2D Pixel;
 			// Screen-visible (in front of camera and inside the viewport rectangle),
 			// not a per-member occlusion trace. This matches P01-03's anchor rule.
-			if (Candidate && ProjectWorldLocationToScreen(Candidate->GetSelectionAnchor(), Pixel) && Box.IsInsideOrOn(Pixel))
+			if (Candidate && ProjectWorldLocationToScreen(Candidate->GetSelectionAnchor(), Pixel) && Box.IsInsideOrOn(Pixel)
+				&& RTSSelectionHUD::HitTacticalMap(*this, Pixel) == RTSSelectionHUD::EMapHit::Outside)
 			{
 				Groups.Add(Candidate->GetSelectionGroupKey());
 			}
@@ -653,6 +814,11 @@ void ARTSPlayerController::IssueOrder()
 	{
 		return;
 	}
+	if (IsCampaignInputBlocked())
+	{
+		bAttackMovePending = false;
+		return;
+	}
 	FVector2D Cursor;
 	if (!ReadSelectionCursor(Cursor))
 	{
@@ -667,16 +833,25 @@ void ARTSPlayerController::IssueOrder()
 		LogP2(FString::Printf(TEXT("Order rejected Cursor=%s Reason=%s"), *Cursor.ToString(), *Reason));
 	};
 
+	// Right-click while A attack-move is armed always cancels first, even on the map title/frame.
 	if (bAttackMovePending)
 	{
 		CancelAttackMoveMode(TEXT("已取消攻击移动"), true);
 		LogP2(FString::Printf(TEXT("AttackMoveCancel reason=RightClick Cursor=%s"), *Cursor.ToString()));
 		return;
 	}
+	const auto MapHit = RTSSelectionHUD::HitTacticalMap(*this, Cursor);
+	if (MapHit == RTSSelectionHUD::EMapHit::Frame) { return; }
 
 	if (IsPaused() || World->IsPaused())
 	{
 		Reject(TEXT("已暂停 · 无法下达指令"));
+		return;
+	}
+	const URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (Simulation && Simulation->IsScenarioStarted() && Simulation->GetOutcome() != ERTSCombatOutcome::Ongoing)
+	{
+		Reject(TEXT("战斗已结束 · 无法下达指令"));
 		return;
 	}
 
@@ -694,17 +869,10 @@ void ARTSPlayerController::IssueOrder()
 		return;
 	}
 
-	const URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
-	if (Simulation && Simulation->IsScenarioStarted() && Simulation->GetOutcome() != ERTSCombatOutcome::Ongoing)
-	{
-		Reject(TEXT("战斗已结束 · 无法下达指令"));
-		return;
-	}
-
 	const bool bQueueRequested = IsInputKeyDown(EKeys::LeftShift) || IsInputKeyDown(EKeys::RightShift);
 	FName TargetKey = NAME_None;
 	FVector TargetLocation = FVector::ZeroVector;
-	if (FindPriorityTargetAtCursor(Cursor, TargetKey, TargetLocation))
+	if (MapHit == RTSSelectionHUD::EMapHit::Outside && FindPriorityTargetAtCursor(Cursor, TargetKey, TargetLocation))
 	{
 		TArray<FName> TargetGroups = Groups.Array();
 		TargetGroups.Sort(FNameLexicalLess());
@@ -810,6 +978,11 @@ void ARTSPlayerController::LogP2(const FString& Message) const
 
 void ARTSPlayerController::FinalizeARelease()
 {
+	if (IsCampaignInputBlocked())
+	{
+		bAKeyDown = false;
+		return;
+	}
 	if (!bAKeyDown)
 	{
 		return;
@@ -830,6 +1003,10 @@ void ARTSPlayerController::TryArmAttackMove()
 {
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -884,6 +1061,10 @@ void ARTSPlayerController::IssueAttackMoveOrder()
 	bAttackMovePending = false;
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -1026,15 +1207,21 @@ bool ARTSPlayerController::FindPriorityTargetAtCursor(const FVector2D& Cursor, F
 	{
 		return false;
 	}
+	const FName MemberKey = Member->GetSelectionMemberKey();
+	// Hidden targets are not priority-pickable and their live coordinates are never read.
+	if (Member->IsCombatFogHidden() || (Simulation->IsFogOfWarActive() && !Simulation->VisibleTo(ERTSCombatFaction::Friendly, MemberKey)))
+	{
+		return false;
+	}
 	ERTSCombatFaction Faction = ERTSCombatFaction::Friendly;
 	FName GroupKey = NAME_None;
 	bool bAlive = false;
 	FVector Location = FVector::ZeroVector;
-	if (!Simulation->GetUnitInfo(Member->GetSelectionMemberKey(), Faction, GroupKey, bAlive, Location) || !bAlive || Faction != ERTSCombatFaction::Enemy)
+	if (!Simulation->GetUnitInfo(MemberKey, Faction, GroupKey, bAlive, Location) || !bAlive || Faction != ERTSCombatFaction::Enemy)
 	{
 		return false;
 	}
-	OutTargetKey = Member->GetSelectionMemberKey();
+	OutTargetKey = MemberKey;
 	OutTargetLocation = Location;
 	return true;
 }
@@ -1061,6 +1248,11 @@ void ARTSPlayerController::IssueAttackOrder(const FVector2D& Cursor, const TArra
 	if (!Simulation || !Simulation->IsScenarioStarted() || !Simulation->GetUnitInfo(TargetKey, TargetFaction, TargetGroup, bAlive, TargetPos) || !bAlive || TargetFaction != ERTSCombatFaction::Enemy)
 	{
 		Reject(TEXT("目标无效 · 请点击存活的敌方单位"));
+		return;
+	}
+	if (Simulation->IsFogOfWarActive() && !Simulation->VisibleTo(ERTSCombatFaction::Friendly, TargetKey))
+	{
+		Reject(TEXT("目标已失效 · 目标不可见"));
 		return;
 	}
 	for (FName Group : SortedGroups)
@@ -1147,7 +1339,17 @@ bool ARTSPlayerController::TraceOrderGround(const FVector2D& Cursor, FVector& Ou
 	UWorld* World = GetWorld();
 	FVector RayOrigin = FVector::ZeroVector;
 	FVector RayDirection = FVector::ZeroVector;
-	if (!World || !DeprojectScreenPositionToWorld(Cursor.X, Cursor.Y, RayOrigin, RayDirection))
+	if (!World) { return false; }
+	FVector2D Ground;
+	const auto MapHit = RTSSelectionHUD::HitTacticalMap(*this, Cursor, &Ground);
+	if (MapHit == RTSSelectionHUD::EMapHit::Frame) { return false; }
+	if (MapHit == RTSSelectionHUD::EMapHit::Ground)
+	{
+		// Map orders are terrain-only, including clicks on contacts and last-seen markers.
+		RayOrigin = FVector(Ground.X, Ground.Y, 30000.0);
+		RayDirection = FVector(0.0, 0.0, -1.0);
+	}
+	else if (!DeprojectScreenPositionToWorld(Cursor.X, Cursor.Y, RayOrigin, RayDirection))
 	{
 		return false;
 	}
@@ -1263,10 +1465,21 @@ void ARTSPlayerController::CycleFormation()
 	{
 		return;
 	}
+	if (IsCampaignInputBlocked())
+	{
+		return;
+	}
 	if (IsPaused() || World->IsPaused())
 	{
 		SetOrderNotice(TEXT("已暂停 · 无法切换队形"), false);
 		UE_LOG(LogRTSInput, Display, TEXT("RTSFormation rejected Reason=Paused"));
+		return;
+	}
+	const URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (Simulation && Simulation->IsScenarioStarted() && Simulation->GetOutcome() != ERTSCombatOutcome::Ongoing)
+	{
+		SetOrderNotice(TEXT("战斗已结束 · 无法切换队形"), false);
+		UE_LOG(LogRTSInput, Display, TEXT("RTSFormation rejected Reason=Terminal"));
 		return;
 	}
 	FormationIndex = (FormationIndex + 1) & 3;
@@ -1282,11 +1495,23 @@ void ARTSPlayerController::StopSelectedOrders()
 	{
 		return;
 	}
+	if (IsCampaignInputBlocked())
+	{
+		return;
+	}
 	if (IsPaused() || World->IsPaused())
 	{
 		SetOrderNotice(TEXT("已暂停 · 无法解除或停止"), false);
 		UE_LOG(LogRTSInput, Display, TEXT("RTSStop rejected Reason=Paused"));
 		LogP2(TEXT("Cancel rejected reason=Paused"));
+		return;
+	}
+	const URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (Simulation && Simulation->IsScenarioStarted() && Simulation->GetOutcome() != ERTSCombatOutcome::Ongoing)
+	{
+		SetOrderNotice(TEXT("战斗已结束 · 无法停令"), false);
+		UE_LOG(LogRTSInput, Display, TEXT("RTSStop rejected Reason=Terminal"));
+		LogP2(TEXT("Cancel rejected reason=Terminal"));
 		return;
 	}
 
@@ -1381,6 +1606,10 @@ void ARTSPlayerController::OnHoldPositionPressed()
 {
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -1489,10 +1718,113 @@ void ARTSPlayerController::OnHoldPositionPressed()
 	}
 }
 
+void ARTSPlayerController::OnGarrisonTogglePressed()
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (!Simulation || !Simulation->IsScenarioStarted())
+	{
+		return;
+	}
+	const FRTSGarrisonSnapshot Garrison = Simulation->GetGarrisonSnapshot();
+	const FRTSCombatSnapshot Combat = Simulation->GetSnapshot();
+	// Other modes/maps leave B completely untouched.
+	if (!Garrison.bEnabled || !Combat.bCampaignEnabled)
+	{
+		return;
+	}
+	const auto Report = [this](const FString& Notice, bool bValid, const FString& Log)
+	{
+		SetOrderNotice(Notice, bValid, false);
+		UE_LOG(LogRTSInput, Display, TEXT("[RTSGarrisonInput] %s"), *Log);
+#if !UE_BUILD_SHIPPING
+		UKismetSystemLibrary::PrintString(this, FString::Printf(TEXT("[RTSGarrisonInput] %s"), *Log), false, true);
+#endif
+	};
+	if (IsPaused() || World->IsPaused())
+	{
+		Report(TEXT("已暂停 · 无法进驻或撤出前哨站"), false, TEXT("result=rejected reason=Paused"));
+		return;
+	}
+	if (Combat.bCampaignBriefing || Combat.CampaignPhase == ERTSCampaignPhase::Briefing)
+	{
+		Report(TEXT("简报阶段 · 无法进驻或撤出前哨站"), false, TEXT("result=rejected reason=Briefing"));
+		return;
+	}
+	if (Combat.Outcome != ERTSCombatOutcome::Ongoing || Combat.CampaignPhase == ERTSCampaignPhase::Resolved)
+	{
+		Report(TEXT("战斗已结束 · 无法进驻或撤出前哨站"), false, TEXT("result=rejected reason=Terminal"));
+		return;
+	}
+	TArray<FName> SelectedGroups;
+	CollectSelectedCombatGroups(SelectedGroups);
+	if (SelectedGroups.IsEmpty())
+	{
+		Report(TEXT("未选中队伍 · 请先左键选择一支友方小队"), false, TEXT("result=rejected reason=NoSelection"));
+		return;
+	}
+	if (SelectedGroups.Num() > 1)
+	{
+		Report(FString::Printf(TEXT("已选 %d 支队伍 · 请只选中一支友队后再按 B"), SelectedGroups.Num()), false,
+			FString::Printf(TEXT("result=rejected reason=MultiSelect groups=%d"), SelectedGroups.Num()));
+		return;
+	}
+	const FName Group = SelectedGroups[0];
+	ERTSCombatFaction Faction = ERTSCombatFaction::Friendly;
+	if (!Simulation->GetGroupFaction(Group, Faction) || Faction != ERTSCombatFaction::Friendly)
+	{
+		Report(TEXT("仅友方小队可进驻前哨站"), false, FString::Printf(TEXT("result=rejected reason=NotFriendly group=%s"), *Group.ToString()));
+		return;
+	}
+	const FRTSCombatSquadSnapshot* Squad = nullptr;
+	for (const FRTSCombatSquadSnapshot& Entry : Combat.Squads)
+	{
+		if (Entry.GroupKey == Group)
+		{
+			Squad = &Entry;
+			break;
+		}
+	}
+	if (!Squad || Squad->Faction != ERTSCombatFaction::Friendly)
+	{
+		Report(TEXT("未选中有效友队 · 请先左键选择友方小队"), false, FString::Printf(TEXT("result=rejected reason=NoFriendlySelection group=%s"), *Group.ToString()));
+		return;
+	}
+	if (Squad->AliveCount <= 0)
+	{
+		Report(TEXT("所选小队已无存活成员"), false, FString::Printf(TEXT("result=rejected reason=Empty group=%s"), *Group.ToString()));
+		return;
+	}
+	if (Squad->bRetreating)
+	{
+		Report(TEXT("队伍正在撤退 · 暂不可进驻或撤出前哨站"), false, FString::Printf(TEXT("result=rejected reason=Retreating group=%s"), *Group.ToString()));
+		return;
+	}
+	FString BackendNotice;
+	const bool bResult = Simulation->ToggleGarrison(Group, BackendNotice);
+	if (BackendNotice.IsEmpty())
+	{
+		BackendNotice = bResult ? TEXT("前哨站指令已下达") : TEXT("前哨站指令被拒绝");
+	}
+	const FRTSGarrisonSnapshot After = Simulation->GetGarrisonSnapshot();
+	const FString Detail = FString::Printf(TEXT("result=%s group=%s ok=%d entering=%d garrisoned=%d arrived=%d/%d reserved=%d owner=%s notice=%s"),
+		bResult ? TEXT("issued") : TEXT("rejected"), *Group.ToString(), bResult ? 1 : 0, After.bEntering ? 1 : 0, After.bGarrisoned ? 1 : 0,
+		After.ArrivedCount, After.Capacity, After.ReservedCount, RTSCaptureRules::OwnerLabel(After.Owner), *BackendNotice);
+	Report(BackendNotice, bResult, Detail);
+}
+
 void ARTSPlayerController::CycleFriendlySquad()
 {
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -1590,6 +1922,10 @@ void ARTSPlayerController::OrderSelectedCover()
 {
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -1731,6 +2067,10 @@ void ARTSPlayerController::OrderSelectedRetreat()
 {
 	UWorld* World = GetWorld();
 	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}
@@ -1899,6 +2239,10 @@ void ARTSPlayerController::OnHotkeyPressed(FKey Key)
 	}
 	UWorld* World = GetWorld();
 	if (Slot == INDEX_NONE || !World || !IsLocalController())
+	{
+		return;
+	}
+	if (IsCampaignInputBlocked())
 	{
 		return;
 	}

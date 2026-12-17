@@ -4,9 +4,14 @@
 
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
+#include "Components/SceneComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
 #include "../Combat/RTSCombatSimulation.h"
 #include "../Selection/RTSSelectionMember.h"
 #include "../Player/RTSCameraPawn.h"
@@ -67,6 +72,428 @@ namespace
 		default: return TEXT("Event");
 		}
 	}
+
+	// P6 outpost exterior: open-top three-wall solid bunker (N/S/E walls with shooting windows) + west (-X) lift door.
+	// Solid walls, door posts and the closed door panel block ECC_WorldStatic queries (QueryOnly); base, trims, guides,
+	// slot rings and mast stay non-colliding. All components keep navigation disabled.
+	void SpawnCampaignOutpostDecor(UWorld* World, const FRTSGarrisonSnapshot& Garrison)
+	{
+		if (!World || !Garrison.bEnabled || Garrison.SlotLocations.IsEmpty())
+		{
+			return;
+		}
+		UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		UStaticMesh* CylinderMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+		UStaticMesh* SphereMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		UMaterialInterface* BaseMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		if (!CubeMesh || !CylinderMesh || !SphereMesh || !BaseMaterial)
+		{
+			UE_LOG(LogRTSEntry, Warning, TEXT("[P6Outpost] basic shape assets unavailable"));
+			return;
+		}
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (It->ActorHasTag(FName(TEXT("P6OutpostDecor"))))
+			{
+				return;
+			}
+		}
+		const FVector Origin = Garrison.Center;
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		Params.Name = FName(TEXT("P6_OutpostDecor"));
+		AActor* Actor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform(Origin), Params);
+		if (!Actor)
+		{
+			UE_LOG(LogRTSEntry, Warning, TEXT("[P6Outpost] decor actor spawn failed"));
+			return;
+		}
+		Actor->SetFlags(RF_Transient);
+		Actor->Tags.Add(FName(TEXT("P6OutpostDecor")));
+		Actor->SetCanBeDamaged(false);
+		Actor->SetActorEnableCollision(true);
+		USceneComponent* Root = NewObject<USceneComponent>(Actor, TEXT("P6OutpostRoot"), RF_Transient);
+		if (!Root)
+		{
+			Actor->Destroy();
+			return;
+		}
+		Root->SetMobility(EComponentMobility::Movable);
+		Root->SetCanEverAffectNavigation(false);
+		Actor->SetRootComponent(Root);
+		Actor->AddInstanceComponent(Root);
+		Root->RegisterComponent();
+		Actor->SetActorLocation(Origin);
+
+		const auto MakeMaterial = [Actor, BaseMaterial](const FLinearColor& Color) -> UMaterialInstanceDynamic*
+		{
+			UMaterialInstanceDynamic* Material = UMaterialInstanceDynamic::Create(BaseMaterial, Actor);
+			if (Material)
+			{
+				Material->SetVectorParameterValue(FName(TEXT("Color")), Color);
+			}
+			return Material;
+		};
+		UMaterialInstanceDynamic* MatBase = MakeMaterial(FLinearColor(0.012f, 0.035f, 0.085f));
+		UMaterialInstanceDynamic* MatPad = MakeMaterial(FLinearColor(0.03f, 0.105f, 0.20f));
+		UMaterialInstanceDynamic* MatWall = MakeMaterial(FLinearColor(0.055f, 0.18f, 0.30f));
+		UMaterialInstanceDynamic* MatCap = MakeMaterial(FLinearColor(0.10f, 0.30f, 0.44f));
+		UMaterialInstanceDynamic* MatGold = MakeMaterial(FLinearColor(1.0f, 0.62f, 0.16f));
+		UMaterialInstanceDynamic* MatMint = MakeMaterial(FLinearColor(0.10f, 0.86f, 0.66f));
+		UMaterialInstanceDynamic* MatPost = MakeMaterial(FLinearColor(0.012f, 0.035f, 0.085f));
+		UMaterialInstanceDynamic* MatDoor = MakeMaterial(FLinearColor(0.075f, 0.13f, 0.19f));
+		UMaterialInstanceDynamic* MatRib = MakeMaterial(FLinearColor(0.16f, 0.38f, 0.52f));
+		UMaterialInstanceDynamic* MatLamp = MakeMaterial(FLinearColor(1.0f, 0.06f, 0.03f));
+		if (!MatBase || !MatPad || !MatWall || !MatCap || !MatGold || !MatMint || !MatPost || !MatDoor || !MatRib || !MatLamp)
+		{
+			Actor->Destroy();
+			return;
+		}
+		const FName DoorSliderTag(TEXT("P6OutpostDoorSlider"));
+		const FName DoorPanelTag(TEXT("P6OutpostDoorPanel"));
+		const FName DoorLampTag(TEXT("P6OutpostDoorLamp"));
+		int32 PartCount = 0;
+		const auto AddPartOn = [Actor, &PartCount](USceneComponent* Parent, UStaticMesh* Mesh, UMaterialInterface* Material,
+			const FVector& Location, const FRotator& Rotation, const FVector& Scale,
+			bool bSolidCollision, FName ComponentName, FName ComponentTag) -> UStaticMeshComponent*
+		{
+			if (!Parent || !Mesh || !Material)
+			{
+				return nullptr;
+			}
+			UStaticMeshComponent* Component = NewObject<UStaticMeshComponent>(Actor, ComponentName, RF_Transient);
+			if (!Component)
+			{
+				return nullptr;
+			}
+			Component->SetMobility(EComponentMobility::Movable);
+			Component->SetupAttachment(Parent);
+			Component->SetStaticMesh(Mesh);
+			Component->SetMaterial(0, Material);
+			if (bSolidCollision)
+			{
+				Component->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+				Component->SetCollisionObjectType(ECC_WorldStatic);
+				Component->SetCollisionResponseToAllChannels(ECR_Block);
+			}
+			else
+			{
+				Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			}
+			Component->SetGenerateOverlapEvents(false);
+			Component->SetCanEverAffectNavigation(false);
+			Component->SetCastShadow(true);
+			if (!ComponentTag.IsNone())
+			{
+				Component->ComponentTags.Add(ComponentTag);
+			}
+			Component->SetRelativeLocationAndRotation(Location, Rotation);
+			Component->SetRelativeScale3D(Scale);
+			Actor->AddInstanceComponent(Component);
+			Component->RegisterComponent();
+			++PartCount;
+			return Component;
+		};
+		const auto AddPart = [&AddPartOn, Root](UStaticMesh* Mesh, UMaterialInterface* Material, const FVector& Location, const FRotator& Rotation, const FVector& Scale)
+		{
+			AddPartOn(Root, Mesh, Material, Location, Rotation, Scale, false, NAME_None, NAME_None);
+		};
+
+		const float HX = FMath::Max(200.0f, Garrison.HalfWidth);
+		const float HY = FMath::Max(200.0f, Garrison.HalfHeight);
+		const float BaseTop = 10.0f;
+
+		// Tiered base: deep outer curb + lighter inner pad, kept flush with the ground plane (never collides).
+		AddPart(CubeMesh, MatBase, FVector(0.0, 0.0, 3.0), FRotator::ZeroRotator, FVector(2.0 * HX / 100.0, 2.0 * HY / 100.0, 0.06));
+		AddPart(CubeMesh, MatPad, FVector(0.0, 0.0, 8.0), FRotator::ZeroRotator, FVector((2.0 * HX - 60.0) / 100.0, (2.0 * HY - 60.0) / 100.0, 0.04));
+
+		// Solid perimeter: thick 40 cm walls, top at Z=250 (240 cm above the pad), 130 cm sill under shooting windows (band 130..195).
+		const float WallT = 40.0f;
+		const float WallCenterX = HX - 35.0f;
+		const float WallCenterY = HY - 35.0f;
+		const float SillTop = 130.0f;
+		const float WindowTop = 195.0f;
+		const float WallTop = 250.0f;
+		const float CapH = 6.0f;
+		const float CapZ = WallTop + CapH * 0.5f;
+		const float WallSpanX = WallCenterX + WallT * 0.5f;
+		const float EastHalfY = WallCenterY - WallT * 0.5f;
+		const float WindowWidth = 160.0f;
+
+		const auto AddWallX = [&](float CenterY, float MinX, float MaxX, float ZMin, float ZMax)
+		{
+			const float Len = MaxX - MinX;
+			if (Len < 1.0f || ZMax <= ZMin)
+			{
+				return;
+			}
+			AddPartOn(Root, CubeMesh, MatWall, FVector((MinX + MaxX) * 0.5f, CenterY, (ZMin + ZMax) * 0.5f), FRotator::ZeroRotator,
+				FVector(Len / 100.0, WallT / 100.0, (ZMax - ZMin) / 100.0), true, NAME_None, NAME_None);
+		};
+		const auto AddWallY = [&](float CenterX, float MinY, float MaxY, float ZMin, float ZMax)
+		{
+			const float Len = MaxY - MinY;
+			if (Len < 1.0f || ZMax <= ZMin)
+			{
+				return;
+			}
+			AddPartOn(Root, CubeMesh, MatWall, FVector(CenterX, (MinY + MaxY) * 0.5f, (ZMin + ZMax) * 0.5f), FRotator::ZeroRotator,
+				FVector(WallT / 100.0, Len / 100.0, (ZMax - ZMin) / 100.0), true, NAME_None, NAME_None);
+		};
+		const auto AddShootingWindowBandX = [&](float CenterY, float MinX, float MaxX, int32 WindowCount)
+		{
+			const float Pier = ((MaxX - MinX) - WindowCount * WindowWidth) / static_cast<float>(WindowCount + 1);
+			float Cursor = MinX;
+			for (int32 Index = 0; Index <= WindowCount; ++Index)
+			{
+				AddWallX(CenterY, Cursor, Cursor + Pier, SillTop, WindowTop);
+				Cursor += Pier + WindowWidth;
+			}
+		};
+		const auto AddShootingWindowBandY = [&](float CenterX, float MinY, float MaxY, int32 WindowCount)
+		{
+			const float Pier = ((MaxY - MinY) - WindowCount * WindowWidth) / static_cast<float>(WindowCount + 1);
+			float Cursor = MinY;
+			for (int32 Index = 0; Index <= WindowCount; ++Index)
+			{
+				AddWallY(CenterX, Cursor, Cursor + Pier, SillTop, WindowTop);
+				Cursor += Pier + WindowWidth;
+			}
+		};
+
+		// North/South walls (along X): full lower sill wall, full lintel, piers between 3 shooting windows per side.
+		for (int32 SideIndex = 0; SideIndex < 2; ++SideIndex)
+		{
+			const float CenterY = (SideIndex == 0 ? -1.0f : 1.0f) * WallCenterY;
+			AddWallX(CenterY, -WallSpanX, WallSpanX, BaseTop, SillTop);
+			AddWallX(CenterY, -WallSpanX, WallSpanX, WindowTop, WallTop);
+			AddShootingWindowBandX(CenterY, -WallSpanX, WallSpanX, 3);
+			AddPart(CubeMesh, MatCap, FVector(0.0, CenterY, CapZ), FRotator::ZeroRotator, FVector((2.0 * WallSpanX + 30.0) / 100.0, (WallT + 12.0) / 100.0, CapH / 100.0));
+		}
+		// East wall (along Y): 2 shooting windows, abutting the N/S walls.
+		AddWallY(WallCenterX, -EastHalfY, EastHalfY, BaseTop, SillTop);
+		AddWallY(WallCenterX, -EastHalfY, EastHalfY, WindowTop, WallTop);
+		AddShootingWindowBandY(WallCenterX, -EastHalfY, EastHalfY, 2);
+		AddPart(CubeMesh, MatCap, FVector(WallCenterX, 0.0, CapZ), FRotator::ZeroRotator, FVector((WallT + 12.0) / 100.0, 2.0 * (WallCenterY - (WallT + 12.0) * 0.5f) / 100.0, CapH / 100.0));
+
+		// West (-X) door assembly: center local (-615, 0) => world (-815, -2450); clear opening 790 cm between posts.
+		const float DoorX = -WallCenterX;
+		const float DoorHalfClear = 395.0f;
+		const float PostWidth = 50.0f;
+		const float PostDepth = 50.0f;
+		const float PostTop = 258.0f;
+		const float PostCenterY = DoorHalfClear + PostWidth * 0.5f;
+		const float DoorPanelBottom = 12.0f;
+		const float DoorPanelHeight = 220.0f;
+		const float DoorPanelThickness = 18.0f;
+		const float DoorPanelWidth = 784.0f;
+		const float DoorClosedCenterZ = DoorPanelBottom + DoorPanelHeight * 0.5f;
+		const float DoorSlideDistance = 242.0f;
+
+		// Door slider: carries the whole panel (panel + bands + ribs) down; closed by default at relative Z = 122.
+		USceneComponent* DoorSlider = NewObject<USceneComponent>(Actor, FName(TEXT("P6OutpostDoorSlider")), RF_Transient);
+		if (!DoorSlider)
+		{
+			Actor->Destroy();
+			return;
+		}
+		DoorSlider->SetMobility(EComponentMobility::Movable);
+		DoorSlider->SetupAttachment(Root);
+		DoorSlider->SetCanEverAffectNavigation(false);
+		DoorSlider->ComponentTags.Add(DoorSliderTag);
+		DoorSlider->SetRelativeLocation(FVector(DoorX, 0.0f, DoorClosedCenterZ));
+		Actor->AddInstanceComponent(DoorSlider);
+		DoorSlider->RegisterComponent();
+
+		// Door panel (solid, QueryOnly WorldStatic) with prominent yellow bands and vertical ribs.
+		AddPartOn(DoorSlider, CubeMesh, MatDoor, FVector(0.0, 0.0, 0.0), FRotator::ZeroRotator,
+			FVector(DoorPanelThickness / 100.0, DoorPanelWidth / 100.0, DoorPanelHeight / 100.0), true, FName(TEXT("P6OutpostDoorPanel")), DoorPanelTag);
+		AddPartOn(DoorSlider, CubeMesh, MatGold, FVector(0.0, 0.0, 54.0), FRotator::ZeroRotator, FVector(0.24, DoorPanelWidth / 100.0, 0.40), false, NAME_None, NAME_None);
+		AddPartOn(DoorSlider, CubeMesh, MatGold, FVector(0.0, 0.0, -60.0), FRotator::ZeroRotator, FVector(0.24, DoorPanelWidth / 100.0, 0.18), false, NAME_None, NAME_None);
+		for (int32 FaceIndex = 0; FaceIndex < 2; ++FaceIndex)
+		{
+			const float FaceSign = FaceIndex == 0 ? -1.0f : 1.0f;
+			const float RibX = FaceSign * (DoorPanelThickness * 0.5f + 2.5f);
+			for (int32 RibIndex = 0; RibIndex < 4; ++RibIndex)
+			{
+				const float RibY = (RibIndex < 2 ? -1.0f : 1.0f) * (RibIndex % 2 == 0 ? 300.0f : 120.0f);
+				AddPartOn(DoorSlider, CubeMesh, MatRib, FVector(RibX, RibY, -4.0), FRotator::ZeroRotator, FVector(0.05, 0.16, 2.04), false, NAME_None, NAME_None);
+			}
+		}
+
+		// Door posts with yellow warning sleeves and gold top caps; lamps on both faces of every post.
+		for (int32 SideIndex = 0; SideIndex < 2; ++SideIndex)
+		{
+			const float SideSign = SideIndex == 0 ? -1.0f : 1.0f;
+			const float PostY = SideSign * PostCenterY;
+			AddPartOn(Root, CubeMesh, MatPost, FVector(DoorX, PostY, (BaseTop + PostTop) * 0.5f), FRotator::ZeroRotator,
+				FVector(PostDepth / 100.0, PostWidth / 100.0, (PostTop - BaseTop) / 100.0), true, NAME_None, NAME_None);
+			const float StripeZ[3] = {70.0f, 130.0f, 190.0f};
+			for (int32 StripeIndex = 0; StripeIndex < 3; ++StripeIndex)
+			{
+				AddPartOn(Root, CubeMesh, MatGold, FVector(DoorX, PostY, StripeZ[StripeIndex]), FRotator::ZeroRotator,
+					FVector((PostDepth + 4.0) / 100.0, (PostWidth + 4.0) / 100.0, 0.26), false, NAME_None, NAME_None);
+			}
+			AddPartOn(Root, CubeMesh, MatGold, FVector(DoorX, PostY, PostTop + 2.5f), FRotator::ZeroRotator,
+				FVector((PostDepth + 6.0) / 100.0, (PostWidth + 6.0) / 100.0, 0.05), false, NAME_None, NAME_None);
+			for (int32 FaceIndex = 0; FaceIndex < 2; ++FaceIndex)
+			{
+				const float FaceSign = FaceIndex == 0 ? -1.0f : 1.0f;
+				const float LampX = DoorX + FaceSign * (PostDepth * 0.5f + 6.0f);
+				const FName LampName(*FString::Printf(TEXT("P6OutpostDoorLamp_%s%s"), SideSign < 0.0f ? TEXT("N") : TEXT("S"), FaceSign < 0.0f ? TEXT("W") : TEXT("E")));
+				AddPartOn(Root, SphereMesh, MatLamp, FVector(LampX, PostY, 226.0f), FRotator::ZeroRotator, FVector(0.30, 0.30, 0.30), false, LampName, DoorLampTag);
+			}
+		}
+
+		// Door header (non-colliding) + yellow top strip so the doorway reads from a top-down view.
+		AddPart(CubeMesh, MatPost, FVector(DoorX, 0.0, 245.0), FRotator::ZeroRotator, FVector(0.42, 8.88, 0.22));
+		AddPart(CubeMesh, MatGold, FVector(DoorX, 0.0, 258.0), FRotator::ZeroRotator, FVector(0.30, 7.88, 0.06));
+
+		// Threshold plate + flush floor guide lanes on the pad (never collides).
+		AddPart(CubeMesh, MatGold, FVector(DoorX, 0.0, BaseTop + 0.8f), FRotator::ZeroRotator, FVector(0.30, 7.60, 0.016));
+		AddPart(CubeMesh, MatMint, FVector(-520.0, 150.0, BaseTop + 1.2f), FRotator::ZeroRotator, FVector(1.40, 0.10, 0.024));
+		AddPart(CubeMesh, MatMint, FVector(-520.0, -150.0, BaseTop + 1.2f), FRotator::ZeroRotator, FVector(1.40, 0.10, 0.024));
+		AddPart(CubeMesh, MatGold, FVector(-520.0, 0.0, BaseTop + 1.2f), FRotator::ZeroRotator, FVector(1.40, 0.14, 0.024));
+
+		// Six garrison slot landmarks from the live snapshot; flat frames stay below soldier footing (never collides).
+		for (const FVector& Slot : Garrison.SlotLocations)
+		{
+			const FVector Local = Slot - Origin;
+			const float RingZ = BaseTop + 1.2f;
+			const float Outer = 118.0f;
+			const float Strip = 10.0f;
+			const float Side = (Outer - Strip) * 0.5f;
+			AddPart(CubeMesh, MatMint, FVector(Local.X, Local.Y + Side, RingZ), FRotator::ZeroRotator, FVector(Outer / 100.0, Strip / 100.0, 0.024));
+			AddPart(CubeMesh, MatMint, FVector(Local.X, Local.Y - Side, RingZ), FRotator::ZeroRotator, FVector(Outer / 100.0, Strip / 100.0, 0.024));
+			AddPart(CubeMesh, MatMint, FVector(Local.X + Side, Local.Y, RingZ), FRotator::ZeroRotator, FVector(Strip / 100.0, (Outer - 2.0 * Strip) / 100.0, 0.024));
+			AddPart(CubeMesh, MatMint, FVector(Local.X - Side, Local.Y, RingZ), FRotator::ZeroRotator, FVector(Strip / 100.0, (Outer - 2.0 * Strip) / 100.0, 0.024));
+			AddPart(CubeMesh, MatGold, FVector(Local.X, Local.Y, BaseTop + 1.3f), FRotator(0.0, 45.0, 0.0), FVector(0.16, 0.16, 0.026));
+		}
+
+		// One communication mast with warm-gold collars, crossarms and a mint signal lamp (kept inside the wall inner faces).
+		const float MastX = HX - 105.0f;
+		const float MastY = HY - 105.0f;
+		AddPart(CylinderMesh, MatPad, FVector(MastX, MastY, BaseTop + 7.0f), FRotator::ZeroRotator, FVector(0.50, 0.50, 0.14));
+		AddPart(CylinderMesh, MatPost, FVector(MastX, MastY, BaseTop + 240.0f), FRotator::ZeroRotator, FVector(0.16, 0.16, 4.80));
+		AddPart(CylinderMesh, MatGold, FVector(MastX, MastY, BaseTop + 100.0f), FRotator::ZeroRotator, FVector(0.38, 0.38, 0.10));
+		AddPart(CylinderMesh, MatGold, FVector(MastX, MastY, BaseTop + 350.0f), FRotator::ZeroRotator, FVector(0.38, 0.38, 0.10));
+		AddPart(CubeMesh, MatGold, FVector(MastX, MastY, BaseTop + 420.0f), FRotator(0.0, 25.0, 0.0), FVector(0.96, 0.06, 0.06));
+		AddPart(CubeMesh, MatGold, FVector(MastX, MastY, BaseTop + 420.0f), FRotator(0.0, -65.0, 0.0), FVector(0.96, 0.06, 0.06));
+		AddPart(SphereMesh, MatMint, FVector(MastX, MastY, BaseTop + 492.0f), FRotator::ZeroRotator, FVector(0.28, 0.28, 0.28));
+
+		// Read-only build self-check via ECC_WorldStatic queries; restores the default closed state before returning.
+		FCollisionQueryParams ProbeQuery(SCENE_QUERY_STAT(P6OutpostBuildProbe), false);
+		const FCollisionObjectQueryParams WorldStaticQuery(ECC_WorldStatic);
+		const auto TraceHitsActor = [World, Actor, &ProbeQuery, &WorldStaticQuery](const FVector& Start, const FVector& End) -> bool
+		{
+			FHitResult Hit;
+			return World->LineTraceSingleByObjectType(Hit, Start, End, WorldStaticQuery, ProbeQuery) && Hit.GetActor() == Actor;
+		};
+		const bool bClosedBlocks = TraceHitsActor(Origin + FVector(-760.0, 0.0, 90.0), Origin + FVector(-520.0, 0.0, 90.0));
+		const bool bLowerWallSolid = TraceHitsActor(Origin + FVector(0.0, -380.0, 70.0), Origin + FVector(0.0, -560.0, 70.0));
+		const bool bWindowBandOpen = !TraceHitsActor(Origin + FVector(0.0, -380.0, 160.0), Origin + FVector(0.0, -560.0, 160.0));
+		const bool bEastWallSolid = TraceHitsActor(Origin + FVector(460.0, 0.0, 70.0), Origin + FVector(720.0, 0.0, 70.0));
+		FHitResult PostHitNeg;
+		FHitResult PostHitPos;
+		const bool bPostNeg = World->LineTraceSingleByObjectType(PostHitNeg, Origin + FVector(DoorX, 0.0, 242.0), Origin + FVector(DoorX, -520.0, 242.0), WorldStaticQuery, ProbeQuery) && PostHitNeg.GetActor() == Actor;
+		const bool bPostPos = World->LineTraceSingleByObjectType(PostHitPos, Origin + FVector(DoorX, 0.0, 242.0), Origin + FVector(DoorX, 520.0, 242.0), WorldStaticQuery, ProbeQuery) && PostHitPos.GetActor() == Actor;
+		const float ClearWidth = (bPostNeg && bPostPos) ? static_cast<float>(PostHitPos.ImpactPoint.Y - PostHitNeg.ImpactPoint.Y) : 0.0f;
+		const bool bClearWidthOk = FMath::Abs(ClearWidth - 2.0f * DoorHalfClear) <= 2.0f;
+		const bool bOpenedCall = ARTSGameMode::ApplyCampaignOutpostDoor(Actor, 1.0f);
+		const float OpenedAlpha = ARTSGameMode::GetCampaignOutpostDoorOpen(World);
+		const bool bOpenPasses = bOpenedCall && !TraceHitsActor(Origin + FVector(-760.0, 0.0, 90.0), Origin + FVector(-520.0, 0.0, 90.0));
+		const bool bClosedCall = ARTSGameMode::ApplyCampaignOutpostDoor(Actor, 0.0f);
+		const float ClosedAlpha = ARTSGameMode::GetCampaignOutpostDoorOpen(World);
+		const bool bClosedAgain = bClosedCall && TraceHitsActor(Origin + FVector(-760.0, 0.0, 90.0), Origin + FVector(-520.0, 0.0, 90.0));
+		const bool bDefaultClosed = FMath::IsNearlyZero(ClosedAlpha, 0.001f);
+		const bool bBuildPass = bClosedBlocks && bLowerWallSolid && bWindowBandOpen && bEastWallSolid && bClearWidthOk && bOpenPasses && bClosedAgain && bDefaultClosed;
+		const FString Report = FString::Printf(
+			TEXT("[P6Outpost] build %s parts=%d center=(%.0f,%.0f,%.0f) wallTopZ=%.0f sill=%.0f winTop=%.0f door=(%.0f,%.0f) clearW=%.0f panelH=%.0f closedBlocks=%d openPasses=%d wallSolid=%d windowOpen=%d clearOk=%d alphaOpen=%.2f alphaClosed=%.2f"),
+			bBuildPass ? TEXT("PASS") : TEXT("FAIL"), PartCount, Origin.X, Origin.Y, Origin.Z, WallTop, SillTop, WindowTop,
+			Origin.X + DoorX, Origin.Y, ClearWidth, DoorPanelHeight,
+			bClosedBlocks ? 1 : 0, bOpenPasses ? 1 : 0, (bLowerWallSolid && bEastWallSolid) ? 1 : 0, bWindowBandOpen ? 1 : 0, bClearWidthOk ? 1 : 0,
+			OpenedAlpha, ClosedAlpha);
+		UE_LOG(LogRTSEntry, Display, TEXT("%s"), *Report);
+		UKismetSystemLibrary::PrintString(World, Report, false, true, bBuildPass ? FLinearColor(0.35f, 1.0f, 0.65f) : FLinearColor(1.0f, 0.25f, 0.2f), 8.0f, FName(TEXT("P6Outpost")));
+	}
+}
+
+AActor* ARTSGameMode::FindCampaignOutpost(const UObject* WorldContextObject)
+{
+	UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+	if (!World || !World->IsGameWorld())
+	{
+		return nullptr;
+	}
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		if (It->ActorHasTag(FName(TEXT("P6OutpostDecor"))))
+		{
+			return *It;
+		}
+	}
+	return nullptr;
+}
+
+bool ARTSGameMode::ApplyCampaignOutpostDoor(AActor* Outpost, float OpenAlpha)
+{
+	if (!IsValid(Outpost))
+	{
+		return false;
+	}
+	USceneComponent* Slider = Outpost->FindComponentByTag<USceneComponent>(FName(TEXT("P6OutpostDoorSlider")));
+	UStaticMeshComponent* Panel = Outpost->FindComponentByTag<UStaticMeshComponent>(FName(TEXT("P6OutpostDoorPanel")));
+	if (!Slider || !Panel)
+	{
+		return false;
+	}
+	const float Alpha = FMath::Clamp(OpenAlpha, 0.0f, 1.0f);
+	constexpr float ClosedCenterZ = 122.0f;
+	constexpr float SlideDistance = 242.0f;
+	FVector SliderLocation = Slider->GetRelativeLocation();
+	SliderLocation.Z = ClosedCenterZ - SlideDistance * Alpha;
+	Slider->SetRelativeLocation(SliderLocation, false, nullptr, ETeleportType::TeleportPhysics);
+	Panel->SetCollisionEnabled(Alpha >= 0.999f ? ECollisionEnabled::NoCollision : ECollisionEnabled::QueryOnly);
+	const FLinearColor LampColor = Alpha <= 0.001f ? FLinearColor(1.0f, 0.06f, 0.03f)
+		: (Alpha >= 0.999f ? FLinearColor(0.10f, 0.86f, 0.66f) : FLinearColor(1.0f, 0.62f, 0.16f));
+	const TArray<UActorComponent*> Lamps = Outpost->GetComponentsByTag(UStaticMeshComponent::StaticClass(), FName(TEXT("P6OutpostDoorLamp")));
+	for (UActorComponent* Component : Lamps)
+	{
+		if (UStaticMeshComponent* Lamp = Cast<UStaticMeshComponent>(Component))
+		{
+			const int32 MaterialCount = Lamp->GetNumMaterials();
+			for (int32 MaterialIndex = 0; MaterialIndex < MaterialCount; ++MaterialIndex)
+			{
+				if (UMaterialInstanceDynamic* LampMaterial = Cast<UMaterialInstanceDynamic>(Lamp->GetMaterial(MaterialIndex)))
+				{
+					LampMaterial->SetVectorParameterValue(FName(TEXT("Color")), LampColor);
+				}
+			}
+		}
+	}
+	return true;
+}
+
+bool ARTSGameMode::SetCampaignOutpostDoorOpen(const UObject* WorldContextObject, float OpenAlpha)
+{
+	return ApplyCampaignOutpostDoor(FindCampaignOutpost(WorldContextObject), OpenAlpha);
+}
+
+float ARTSGameMode::GetCampaignOutpostDoorOpen(const UObject* WorldContextObject)
+{
+	const AActor* Outpost = FindCampaignOutpost(WorldContextObject);
+	if (!Outpost)
+	{
+		return -1.0f;
+	}
+	const USceneComponent* Slider = Outpost->FindComponentByTag<USceneComponent>(FName(TEXT("P6OutpostDoorSlider")));
+	if (!Slider)
+	{
+		return -1.0f;
+	}
+	constexpr float ClosedCenterZ = 122.0f;
+	constexpr float SlideDistance = 242.0f;
+	return FMath::Clamp((ClosedCenterZ - Slider->GetRelativeLocation().Z) / SlideDistance, 0.0f, 1.0f);
 }
 
 ARTSGameMode::ARTSGameMode()
@@ -119,7 +546,7 @@ void ARTSGameMode::Tick(float DeltaSeconds)
 		}
 		const FString Line = FString::Printf(TEXT("[P02-05] t=%.2f Event=%s Source=%s Target=%s Value=%.1f %s"),
 			Event.TimeSeconds, EventLabel(Event.Type), *Event.SourceKey.ToString(), *Event.TargetKey.ToString(), Event.Value, *Event.Text);
-		UKismetSystemLibrary::PrintString(this, Line, true, true, FLinearColor(1.0f, 0.88f, 0.42f), 3.0f, FName(TEXT("P02CombatEvent")));
+		UKismetSystemLibrary::PrintString(this, Line, false, true, FLinearColor(1.0f, 0.88f, 0.42f), 3.0f, FName(TEXT("P02CombatEvent")));
 	}
 	CombatTelemetryTimer += DeltaSeconds;
 	const int32 CurrentOutcome = static_cast<int32>(Snapshot.Outcome);
@@ -134,6 +561,33 @@ void ARTSGameMode::Tick(float DeltaSeconds)
 void ARTSGameMode::PrintCombatEventSummary() const
 {
 	PrintCombatSnapshot(TEXT("Start"));
+}
+
+FRTSCaptureConfig ARTSGameMode::BuildCaptureConfig() const
+{
+	FRTSCaptureConfig Config = RTSCaptureRules::MakeDefaultConfig();
+	Config.Center = CaptureCenter;
+	Config.Radius = FMath::Max(0.0f, CaptureRadius);
+	Config.TickSeconds = FMath::Max(0.01f, CaptureTickSeconds);
+	Config.CaptureTicks = FMath::Max(1, FMath::RoundToInt(CaptureDurationSeconds / Config.TickSeconds));
+	Config.ScoreTenthsPerTick = FMath::Max(0, FMath::RoundToInt(CaptureScorePerSecond * Config.TickSeconds * 10.0));
+	Config.GoalScoreTenths = FMath::Max(1, FMath::RoundToInt(CaptureGoalScore * 10.0f));
+	Config.MatchTicks = FMath::Max(1, FMath::RoundToInt(CaptureMatchSeconds / Config.TickSeconds));
+	return Config;
+}
+
+FRTSCampaignConfig ARTSGameMode::BuildCampaignConfig() const
+{
+	FRTSCampaignConfig Config = RTSCaptureRules::MakeDefaultCampaignConfig();
+	Config.Relay = BuildCaptureConfig();
+	Config.EvacCenter = EvacCenter;
+	Config.EvacRadius = FMath::Max(0.0f, EvacRadius);
+	Config.TickSeconds = FMath::Max(0.01f, CaptureTickSeconds);
+	Config.DefendHoldTicks = FMath::Max(1, FMath::RoundToInt(CampaignDefendSeconds / Config.TickSeconds));
+	Config.EvacHoldTicks = FMath::Max(1, FMath::RoundToInt(CampaignEvacSeconds / Config.TickSeconds));
+	Config.EvacRequiredUnits = FMath::Max(1, CampaignEvacRequiredUnits);
+	Config.MatchTicks = FMath::Max(1, FMath::RoundToInt(CampaignMatchSeconds / Config.TickSeconds));
+	return Config;
 }
 
 void ARTSGameMode::PrintCombatSnapshot(const TCHAR* Context) const
@@ -169,14 +623,38 @@ void ARTSGameMode::PrintCombatSnapshot(const TCHAR* Context) const
 		Snapshot.EnemyAlive, Snapshot.EnemyTotal, G1Alive, G2Alive, G3Alive,
 		Snapshot.TotalShotsFired, Snapshot.TotalDamageApplied, MinHealth, Snapshot.MinEnergyObserved,
 		Snapshot.RechargeStarts, Snapshot.RechargeRecoveries, Snapshot.OccludedEnemyPairs, Snapshot.ActiveEngagements);
-	UKismetSystemLibrary::PrintString(this, Line, true, true, FLinearColor(0.45f, 0.95f, 1.0f), 2.5f, FName(TEXT("P02CombatSummary")));
+	UKismetSystemLibrary::PrintString(this, Line, false, true, FLinearColor(0.45f, 0.95f, 1.0f), 2.5f, FName(TEXT("P02CombatSummary")));
+	const FString CaptureLine = FString::Printf(
+		TEXT("[RTSCapture] %s mode=%d status=%s owner=%s p=%d(%.1fs) score=%.1f/%.1f goal=%.1f inZone=%d/%d contested=%d scoring=%s clock=%.1f rem=%.1f end=%s reason=%s"),
+		Context, Snapshot.bCampaignEnabled ? 2 : (Snapshot.bCaptureEnabled ? 1 : 0), *Snapshot.CaptureStatusText, RTSCaptureRules::OwnerLabel(Snapshot.CaptureOwner),
+		Snapshot.CaptureProgressCells, Snapshot.CaptureProgressSeconds, Snapshot.FriendlyScore, Snapshot.EnemyScore, Snapshot.CaptureGoalScore,
+		Snapshot.bFriendlyInCaptureZone ? 1 : 0, Snapshot.bEnemyInCaptureZone ? 1 : 0, Snapshot.bCaptureContested ? 1 : 0,
+		RTSCaptureRules::OwnerLabel(Snapshot.CaptureScoringSide), Snapshot.MatchTimeElapsed, Snapshot.MatchTimeRemaining,
+		RTSCaptureRules::EndReasonLabel(Snapshot.CaptureEndReason), *Snapshot.CaptureReason);
+	UKismetSystemLibrary::PrintString(this, CaptureLine, false, true, FLinearColor(0.95f, 0.75f, 0.35f), 3.0f, FName(TEXT("RTSCaptureSummary")));
+	if (Snapshot.bCampaignEnabled)
+	{
+		const FString CampaignLine = FString::Printf(
+			TEXT("[RTSCampaign] %s phase=%s briefing=%d confirmed=%d defend=%.1f/%.1f evac=%.1f/%.1f units=%d/%d ready=%d clock=%.1f rem=%.1f end=%s reason=%s"),
+			Context, *Snapshot.CampaignPhaseText, Snapshot.bCampaignBriefing ? 1 : 0, Snapshot.bCampaignConfirmed ? 1 : 0,
+			Snapshot.CampaignDefendSeconds, Snapshot.CampaignDefendGoalSeconds,
+			Snapshot.CampaignEvacSeconds, Snapshot.CampaignEvacGoalSeconds,
+			Snapshot.CampaignEvacPresent, Snapshot.CampaignEvacRequired, Snapshot.bCampaignEvacReady ? 1 : 0,
+			Snapshot.CampaignMatchSeconds, Snapshot.CampaignMatchRemainingSeconds,
+			RTSCaptureRules::EndReasonLabel(Snapshot.CaptureEndReason), *Snapshot.CaptureReason);
+		UKismetSystemLibrary::PrintString(this, CampaignLine, false, true, FLinearColor(0.55f, 0.85f, 1.0f), 3.0f, FName(TEXT("RTSCampaignSummary")));
+	}
 }
 
 void ARTSGameMode::SpawnBaselineSelectionFixture()
 {
 	UWorld* World = GetWorld();
-	if (bBaselineSelectionFixtureSeeded || !World || !World->IsGameWorld()
-		|| UWorld::RemovePIEPrefix(World->GetOutermost()->GetName()) != TEXT("/Game/Maps/Test_Baseline"))
+	if (bBaselineSelectionFixtureSeeded || !World || !World->IsGameWorld())
+	{
+		return;
+	}
+	const FString MapPackageName = UWorld::RemovePIEPrefix(World->GetOutermost()->GetName());
+	if (MapPackageName != TEXT("/Game/Maps/Test_Baseline") && MapPackageName != TEXT("/Game/Maps/Test_Baseline_NavLab"))
 	{
 		return;
 	}
@@ -278,7 +756,7 @@ void ARTSGameMode::SpawnCombatScenario()
 	URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
 	if (!Simulation)
 	{
-		UKismetSystemLibrary::PrintString(World, TEXT("[P02-05] FAIL: combat simulation subsystem unavailable"), true, true);
+		UKismetSystemLibrary::PrintString(World, TEXT("[P02-05] FAIL: combat simulation subsystem unavailable"), false, true);
 		UE_LOG(LogRTSEntry, Error, TEXT("P02-05: combat simulation subsystem unavailable"));
 		return;
 	}
@@ -408,7 +886,7 @@ void ARTSGameMode::SpawnCombatScenario()
 	const bool bSpawnPass = FailedSpawns == 0 && SpawnedActors.Num() == 18 && EligibleFriendlies == 12 && Enemies == 6 && MinSpacing >= 290.0;
 	const FString SpawnReport = FString::Printf(TEXT("[P02-05] Spawn %s: total=%d friendlySelectable=%d enemy=%d minSpacing=%.1fcm buffer=%.1fs"),
 		bSpawnPass ? TEXT("PASS") : TEXT("FAIL"), SpawnedActors.Num(), EligibleFriendlies, Enemies, MinSpacing, CombatEntryBufferSeconds);
-	UKismetSystemLibrary::PrintString(World, SpawnReport, true, true, FLinearColor(0.45f, 0.95f, 1.0f), 5.0f, FName(TEXT("P02CombatSpawn")));
+	UKismetSystemLibrary::PrintString(World, SpawnReport, false, true, FLinearColor(0.45f, 0.95f, 1.0f), 5.0f, FName(TEXT("P02CombatSpawn")));
 	if (!bSpawnPass)
 	{
 		UE_LOG(LogRTSEntry, Error, TEXT("%s"), *SpawnReport);
@@ -418,5 +896,15 @@ void ARTSGameMode::SpawnCombatScenario()
 	LastPrintedCombatEventSequence = 0;
 	CombatTelemetryTimer = 0.0f;
 	LastPrintedOutcome = 0;
+	Simulation->SetCaptureConfig(BuildCaptureConfig());
+	Simulation->SetCampaignConfig(BuildCampaignConfig());
 	Simulation->StartCombat(CombatEntryBufferSeconds);
+	if (Simulation->IsScenarioStarted() && Simulation->IsCampaignModeEnabled())
+	{
+		const FRTSGarrisonSnapshot Garrison = Simulation->GetGarrisonSnapshot();
+		if (Garrison.bEnabled && Garrison.SlotLocations.Num() > 0)
+		{
+			SpawnCampaignOutpostDecor(World, Garrison);
+		}
+	}
 }

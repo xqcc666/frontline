@@ -49,6 +49,7 @@ private:
 	void OrderSelectedCover();
 	void OrderSelectedRetreat();
 	void OnHoldPositionPressed();
+	void OnGarrisonTogglePressed();
 	void CycleFriendlySquad();
 	void FinalizeARelease();
 	void TryArmAttackMove();
@@ -64,6 +65,9 @@ private:
 	void AddOrderMarker(const FVector& WorldLocation, bool bHasWorld, const FVector2D& ScreenLocation, bool bValid, const FString& Label) const;
 	void SetOrderNotice(const FString& Text, bool bValid, bool bPartial = false) const;
 	void UnbindSelectionActor(AActor& Actor);
+	void OnEnterPressed();
+	bool IsCampaignInputBlocked() const;
+	void RestartCampaignLevel();
 
 	UFUNCTION()
 	void OnSelectionActorDestroyed(AActor* Actor);
@@ -97,6 +101,8 @@ private:
 	double AKeyPressRealTime = 0.0;
 	bool bAttackMovePending = false;
 	double AttackMoveArmedRealTime = 0.0;
+	bool bCampaignRestartPending = false;
+	bool bCampaignInputBlockedLast = false;
 	FName LastTabGroup = NAME_None;
 	FVector2D DragDelta = FVector2D::ZeroVector;
 	float WheelSteps = 0.0f;

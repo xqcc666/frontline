@@ -94,6 +94,13 @@ void ARTSCameraPawn::UpdateCameraInput(float DeltaSeconds, FVector2D PanAxis, FV
 	}
 }
 
+void ARTSCameraPawn::FocusTacticalMap(FVector2D GroundPoint)
+{
+	TargetFocus = ConstrainPan(GroundPoint);
+	SetActorLocation(FVector(TargetFocus.X, TargetFocus.Y, GroundPlaneZ));
+	LogCameraState(TEXT("TacticalMap"));
+}
+
 void ARTSCameraPawn::ResetCameraInput()
 {
 	const FVector Location = GetActorLocation();

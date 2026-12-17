@@ -4,9 +4,12 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "../Selection/RTSSelectionMember.h"
 #include "RTSCoverSystem.h"
+#include "RTSCaptureRules.h"
+#include "RTSFogOfWar.h"
 #include "RTSCombatSimulation.generated.h"
 
 class ARTSSelectionMember;
+class AActor;
 
 UENUM(BlueprintType)
 enum class ERTSCombatOutcome : uint8
@@ -449,6 +452,128 @@ struct FRTSCombatSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category="RTS|Combat")
 	TArray<FRTSCombatSquadSnapshot> Squads;
+
+	// P4 capture mode public snapshot fields (plain fields, readable by AI/HUD C++).
+	bool bCaptureEnabled = false;
+	FVector CaptureCenter = FVector::ZeroVector;
+	float CaptureRadius = 0.0f;
+	bool bFriendlyInCaptureZone = false;
+	bool bEnemyInCaptureZone = false;
+	bool bCaptureContested = false;
+	ERTSCaptureOwner CaptureOwner = ERTSCaptureOwner::None;
+	int32 CaptureProgressCells = 0;
+	float CaptureProgressSeconds = 0.0f;
+	ERTSCaptureOwner CaptureScoringSide = ERTSCaptureOwner::None;
+	bool bFriendlyScoringNow = false;
+	bool bEnemyScoringNow = false;
+	int32 FriendlyScoreTenths = 0;
+	int32 EnemyScoreTenths = 0;
+	float FriendlyScore = 0.0f;
+	float EnemyScore = 0.0f;
+	int32 CaptureGoalScoreTenths = 300;
+	float CaptureGoalScore = 30.0f;
+	float MatchTimeRemaining = 0.0f;
+	float MatchTimeLimit = 0.0f;
+	float MatchTimeElapsed = 0.0f;
+	int32 MatchTicksRemaining = 0;
+	ERTSCaptureEndReason CaptureEndReason = ERTSCaptureEndReason::None;
+	FString CaptureReason;
+	FString CaptureStatusText;
+	uint64 CaptureResolutionSerial = 0;
+
+	// Campaign mode (RTS.Capture=2) public snapshot fields (plain fields, readable by UI/AI C++).
+	bool bCampaignEnabled = false;
+	ERTSCampaignPhase CampaignPhase = ERTSCampaignPhase::Briefing;
+	bool bCampaignBriefing = false;
+	bool bCampaignConfirmed = false;
+	float CampaignDefendSeconds = 0.0f;
+	float CampaignDefendGoalSeconds = 0.0f;
+	int32 CampaignDefendTicks = 0;
+	int32 CampaignDefendGoalTicks = 0;
+	float CampaignEvacSeconds = 0.0f;
+	float CampaignEvacGoalSeconds = 0.0f;
+	int32 CampaignEvacTicks = 0;
+	int32 CampaignEvacGoalTicks = 0;
+	int32 CampaignEvacPresent = 0;
+	int32 CampaignEvacRequired = 0;
+	bool bCampaignEvacReady = false;
+	FVector CampaignEvacCenter = FVector::ZeroVector;
+	float CampaignEvacRadius = 0.0f;
+	FString CampaignPhaseText;
+	FString CampaignStatusText;
+	int32 CampaignMatchTicksProcessed = 0;
+	float CampaignMatchSeconds = 0.0f;
+	float CampaignMatchRemainingSeconds = 0.0f;
+};
+
+/** P6 building garrison request rejection reasons (plain C++; no reflection). */
+enum class ERTSGarrisonRequestResult : uint8
+{
+	Ok,
+	Disabled,
+	Unavailable,
+	Paused,
+	Briefing,
+	Terminal,
+	NotFriendly,
+	Retreating,
+	Empty,
+	OccupiedByOther,
+	AlreadyInside,
+	InvalidDestination
+};
+
+/** Pure capture state for the B outpost building (shared by live update and RTS.GarrisonProbe). */
+struct FRTSGarrisonCaptureState
+{
+	ERTSCaptureOwner Owner = ERTSCaptureOwner::None;
+	ERTSCaptureOwner CapturingSide = ERTSCaptureOwner::None;
+	float ProgressSeconds = 0.0f;
+	bool bFriendlyPresent = false;
+	bool bEnemyPresent = false;
+	bool bContested = false;
+};
+
+/** Read-only per-slot view for HUD. Enemy reservation identity is never exposed. */
+struct FRTSGarrisonSlotSnapshot
+{
+	int32 SlotIndex = INDEX_NONE;
+	FVector Location = FVector::ZeroVector;
+	bool bReserved = false;
+	bool bReservedByFriendly = false;
+	bool bReservedByEnemy = false;
+	FName ReservedGroup = NAME_None;
+	FName UnitKey = NAME_None;
+	bool bUnitArrived = false;
+	bool bProtected = false;
+};
+
+/** Read-only building garrison snapshot for HUD; never contains hidden enemy unit identities or coordinates. */
+struct FRTSGarrisonSnapshot
+{
+	bool bEnabled = false;
+	bool bFrozen = false;
+	bool bEntering = false;
+	bool bGarrisoned = false;
+	FVector Center = FVector::ZeroVector;
+	float HalfWidth = 0.0f;
+	float HalfHeight = 0.0f;
+	FVector ExitLocation = FVector::ZeroVector;
+	int32 Capacity = 0;
+	int32 ReservedCount = 0;
+	int32 ArrivedCount = 0;
+	float CaptureGoalSeconds = 3.0f;
+	ERTSCaptureOwner Owner = ERTSCaptureOwner::None;
+	ERTSCaptureOwner CapturingSide = ERTSCaptureOwner::None;
+	float CaptureProgressSeconds = 0.0f;
+	bool bFriendlyPresent = false;
+	bool bEnemyPresent = false;
+	bool bContested = false;
+	bool bReserved = false;
+	FName ReservedGroup = NAME_None;
+	bool bReservedByEnemy = false;
+	TArray<FVector> SlotLocations;
+	TArray<FRTSGarrisonSlotSnapshot> Slots;
 };
 
 /**
@@ -464,9 +589,25 @@ class FRONTLINE_API URTSCombatSimulation : public UTickableWorldSubsystem
 public:
 	void RegisterCombatUnit(ARTSSelectionMember& Actor, FName UnitKey, FName GroupKey, ERTSCombatFaction Faction);
 	void StartCombat(float EntryBufferSeconds);
+	// Clears all round-level state so the GameMode can respawn units and call StartCombat for a new round (resamples RTS.Capture).
+	void ResetCombatForNextRound();
+	void SetCaptureConfig(const FRTSCaptureConfig& InConfig) { CaptureConfig = InConfig; }
+	const FRTSCaptureConfig& GetCaptureConfig() const { return CaptureConfig; }
+	void SetCampaignConfig(const FRTSCampaignConfig& InConfig) { CampaignConfig = InConfig; }
+	const FRTSCampaignConfig& GetCampaignConfig() const { return CampaignConfig; }
+	bool IsCaptureModeEnabled() const { return bCaptureEnabled; }
+	bool IsCampaignModeEnabled() const { return bCampaignEnabled; }
+	bool IsBriefingActive() const { return bBriefingActive; }
+	/** True while the campaign briefing awaits confirmation: clock, AI, combat, movement and new orders stay frozen. */
+	bool IsCampaignBriefingFrozen() const { return bCampaignEnabled && bBriefingActive && Outcome == ERTSCombatOutcome::Ongoing; }
+	/** Public briefing confirmation hook (next step binds Enter). Starts the original 3s buffer, then the 180s match clock. */
+	UFUNCTION(BlueprintCallable, Category="RTS|Campaign")
+	bool ConfirmBriefing();
 
 	bool IsScenarioStarted() const { return bScenarioStarted; }
 	ERTSCombatOutcome GetOutcome() const { return Outcome; }
+	ERTSCaptureEndReason GetCaptureEndReason() const { return CaptureEndReason; }
+	const FString& GetCaptureReason() const { return CaptureReason; }
 	FRTSCombatSnapshot GetSnapshot() const;
 	// Read-only unit/squad queries for movement orders and HUD controllers; never mutate simulation state.
 	bool GetUnitInfo(FName UnitKey, ERTSCombatFaction& OutFaction, FName& OutGroupKey, bool& bOutAlive, FVector& OutLocation) const;
@@ -497,9 +638,60 @@ public:
 	bool SetCoverSegmentEnabled(FName SegmentId, bool bEnabled);
 	bool IsUnitInCover(FName UnitKey) const;
 
+	// --- P6 building garrison backend (Test_Combat campaign mode 2 only; plain C++, no replication) ---
+	bool IsGarrisonEnabled() const;
+	/** B-key entry: toggle enter/cancel-enter/leave for one friendly group. Multi-select rejection belongs to the controller. */
+	bool ToggleGarrison(FName GroupKey, FString& OutNotice);
+	/** HUD read-only snapshot; no hidden enemy positions/identities are exposed. */
+	FRTSGarrisonSnapshot GetGarrisonSnapshot() const;
+	ERTSGarrisonRequestResult ValidateGarrisonEnterOrder(FName GroupKey, const FVector& Destination) const;
+	bool BeginGarrisonEnter(FName GroupKey);
+	bool ReserveGarrisonSlots(FName GroupKey, const TArray<FName>& MemberKeys, TArray<FVector>& OutSlotLocations);
+	void NotifyGarrisonEnterArrived(FName GroupKey);
+	void NotifyGarrisonEnterFailed(FName GroupKey);
+	void NotifyGarrisonExternalOrder(FName GroupKey);
+	bool IsGroupGarrisonActive(FName GroupKey) const;
+	FVector GetGarrisonCenter() const;
+	const TArray<FVector>& GetGarrisonSlotLocations() const;
+
+	// --- P6 exterior outpost automatic west door (Test_Combat campaign mode 2 only; plain C++, weak actor) ---
+	bool IsCampaignOutpostDoorActive() const;
+	FVector GetCampaignOutpostDoorLocation() const;
+	float GetCampaignOutpostDoorHalfClear() const;
+	bool IsPointInsideCampaignOutpost(const FVector& Point) const;
+	/** Renew the open request (must be called every tick while an order needs the door; expires automatically when not renewed). */
+	void RequestCampaignOutpostDoor(FName Requester);
+	bool IsCampaignOutpostDoorFullyOpen() const;
+	float GetCampaignOutpostDoorAlpha() const;
+
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(URTSCombatSimulation, STATGROUP_Tickables); }
 	virtual void Deinitialize() override;
+
+	// --- P5 Fog of War read-only public API (Test_Combat only; plain C++, no replication) ---
+	const FRTSFogGridInfo& GetFogGridInfo() const;
+	bool IsFogOfWarActive() const;
+	bool IsFogFrozen() const;
+	uint32 GetFogRefreshSerial() const;
+	double GetFogLastRefreshTime() const;
+	bool WorldToFogCell(const FVector& WorldLocation, FIntPoint& OutCell) const;
+	FVector GetFogCellCenter(int32 CellX, int32 CellY) const;
+	ERTSFogCellState GetFogCellState(ERTSCombatFaction Viewer, int32 CellX, int32 CellY) const;
+	bool IsFogCellObstacle(int32 CellX, int32 CellY) const;
+	uint16 GetFogCellWallHeightCm(int32 CellX, int32 CellY) const;
+	int32 GetFogObstacleCellCount() const;
+	int32 GetFogVisibleCellCount(ERTSCombatFaction Viewer) const;
+	int32 GetFogExploredCellCount(ERTSCombatFaction Viewer) const;
+	int32 GetFogUnknownCellCount(ERTSCombatFaction Viewer) const;
+	const TArray<uint8>& GetFogCellStateArray(ERTSCombatFaction Viewer) const;
+	const TArray<uint16>& GetFogWallHeightArray() const;
+	/** Publish exact contacts after a squad movement batch; terrain uses its own slower clock. */
+	void SyncFogContacts();
+	/** Exact shared unit visibility: alive, same/opposing rules, true distance + real WorldStatic line of sight. */
+	bool VisibleTo(ERTSCombatFaction Viewer, FName UnitKey) const;
+	bool GetFogVisibleEnemies(ERTSCombatFaction Viewer, TArray<FRTSFogVisibleUnit>& OutUnits) const;
+	bool GetFogLastSeen(ERTSCombatFaction Viewer, FName UnitKey, FRTSFogMemoryEntry& OutEntry) const;
+	int32 GetFogMemoryList(ERTSCombatFaction Viewer, TArray<FRTSFogMemoryEntry>& OutEntries) const;
 
 protected:
 	virtual bool DoesSupportWorldType(EWorldType::Type WorldType) const override;
@@ -587,6 +779,40 @@ private:
 		int32 CoverProtectedHits = 0;
 	};
 
+	struct FGarrisonState
+	{
+		bool bEnabled = false;
+		FVector Center = FVector::ZeroVector;
+		float HalfWidth = 0.0f;
+		float HalfHeight = 0.0f;
+		FVector ExitLocation = FVector::ZeroVector;
+		TArray<FVector> SlotLocations;
+		FName ReservedGroup = NAME_None;
+		bool bEntering = false;
+		bool bGarrisoned = false;
+		TArray<FName> SlotUnitKeys;
+		TMap<FName, int32> UnitSlotIndex;
+		TSet<FName> ArrivedUnits;
+		ERTSCaptureOwner Owner = ERTSCaptureOwner::None;
+		ERTSCaptureOwner CapturingSide = ERTSCaptureOwner::None;
+		float CaptureProgressSeconds = 0.0f;
+		bool bFriendlyPresent = false;
+		bool bEnemyPresent = false;
+		bool bContested = false;
+		// P6 automatic west door state (per-match plain state; world decor actor held weakly).
+		TWeakObjectPtr<AActor> DoorActor;
+		float DoorAlpha = 0.0f;
+		float DoorClock = 0.0f;
+		float DoorHoldSeconds = 0.0f;
+		float DoorLastFogAlpha = -1.0f;
+		uint8 DoorPhase = 0;
+		bool bDoorFogSynced = false;
+		TMap<FName, float> DoorRequests;
+		TMap<FName, FVector> DoorUnitPrevLocations;
+		int32 DoorCrossingsIn = 0;
+		int32 DoorCrossingsOut = 0;
+	};
+
 	void EmitEvent(ERTSCombatEventType Type, FName SourceKey, FName TargetKey, float Value, const FString& Text);
 	FVector GetUnitAnchor(int32 UnitIndex) const;
 	bool HasLineOfSight(const FVector& From, const FVector& To, const AActor* IgnoreA, const AActor* IgnoreB) const;
@@ -598,6 +824,13 @@ private:
 	float ApplyDamage(int32 TargetIndex, float Amount, int32 SourceIndex, float SuppressionMultiplier = 1.0f);
 	void KillUnit(int32 UnitIndex, int32 SourceIndex);
 	void UpdateOutcome();
+	void UpdateCaptureAndOutcome(double EffectiveMatchDeltaSeconds);
+	void UpdateCampaignAndOutcome(double EffectiveMatchDeltaSeconds);
+	int32 CountEvacEligibleFriendlies() const;
+	void ApplyTerminalOutcome(ERTSCombatOutcome NewOutcome, ERTSCaptureEndReason Reason, const FString& ReasonText);
+	void SampleCapturePresence(bool& bOutFriendlyPresent, bool& bOutEnemyPresent) const;
+	bool IsSquadExcludedFromCapture(FName GroupKey) const;
+	void ResetCaptureStateForScenario();
 	FSquadState* FindSquad(FName GroupKey);
 	const FSquadState* FindSquad(FName GroupKey) const;
 	FSquadState& EnsureSquad(FName GroupKey, ERTSCombatFaction Faction);
@@ -635,12 +868,44 @@ private:
 	FVector GetCoverAnchorOfGroup(FName GroupKey) const;
 	int32 FindNearestAliveEnemyIndex(int32 UnitIndex) const;
 
+	void InitializeGarrisonForScenario();
+	void ResetGarrisonState();
+	void UpdateGarrisonStates(float Dt);
+	void ReleaseGarrisonGroup(FName GroupKey, const TCHAR* Reason);
+	void ReleaseGarrisonForTerminal();
+	void OnGarrisonUnitRemoved(FName UnitKey, const TCHAR* Reason);
+	void DetachGarrisonUnit(FName UnitKey);
+	bool IsGarrisonUnitAtSlotNow(FName UnitKey, int32 SlotIndex) const;
+	bool IsUnitGarrisonProtectedNow(const FUnit& Unit) const;
+	int32 CountGarrisonArrived() const;
+
+	void UpdateCampaignOutpostDoor(float DeltaTime, bool bAdvance);
+	void SyncCampaignOutpostFog();
+
+	void ResetFogState();
+	void InitializeFogForScenario();
+	void RefreshFog(double NowSeconds);
+	void UpdateFogMemoryForFaction(uint8 ViewerSide, double NowSeconds);
+	bool ComputeUnitVisibleTo(ERTSCombatFaction Viewer, int32 TargetIndex) const;
+	bool IsTestCombatMap() const;
+	static int32 FogFactionSide(ERTSCombatFaction Faction);
+
 	TArray<FUnit> Units;
 	TMap<FName, FSquadState> Squads;
 	TMap<FName, FEnemyAIState> EnemyAIStates;
 	FRTSCombatTuning Tuning;
 	TArray<FRTSCombatEvent> RecentEvents;
 	ERTSCombatOutcome Outcome = ERTSCombatOutcome::Ongoing;
+	FRTSCaptureConfig CaptureConfig;
+	FRTSCaptureState CaptureState;
+	FRTSCampaignConfig CampaignConfig;
+	FRTSCampaignState CampaignState;
+	bool bCaptureEnabled = false;
+	bool bCampaignEnabled = false;
+	bool bBriefingActive = false;
+	ERTSCaptureEndReason CaptureEndReason = ERTSCaptureEndReason::None;
+	FString CaptureReason;
+	uint64 CaptureResolutionSerial = 0;
 	bool bScenarioStarted = false;
 	bool bBufferActive = false;
 	float BufferRemaining = 0.0f;
@@ -665,4 +930,7 @@ private:
 	int32 CoverInvalidations = 0;
 	int32 CoverMitigatedHits = 0;
 	float CoverMitigatedDamage = 0.0f;
+	FRTSFogOfWarState FogState;
+	float FogRefreshAccumulator = 0.0f;
+	FGarrisonState Garrison;
 };

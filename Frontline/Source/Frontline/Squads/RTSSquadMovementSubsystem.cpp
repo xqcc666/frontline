@@ -13,6 +13,8 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogRTSSquadMovement, Log, All);
 
+#include "RTSNavLab.inl"
+
 namespace
 {
 	using EResult = ERTSSquadOrderResult;
@@ -30,6 +32,13 @@ namespace
 	constexpr double StandbyMaxTravel = 340.0;
 	constexpr float StandbyReleaseDelay = 0.45f;
 	constexpr float StandbyReturnCooldown = 0.35f;
+
+	bool IsMovingOrderType(ERTSSquadOrderType Type)
+	{
+		return Type == ERTSSquadOrderType::Move || Type == ERTSSquadOrderType::Attack
+			|| Type == ERTSSquadOrderType::AttackMove || Type == ERTSSquadOrderType::Retreat
+			|| Type == ERTSSquadOrderType::EnterBuilding;
+	}
 
 	// Only active while a compact formation is clearing a shared exit. The caller's
 	// destination never changes; a shoulder is a waypoint, not a successful order.
@@ -57,6 +66,7 @@ namespace
 	};
 	TMap<TWeakObjectPtr<AActor>, FMemberMotionProgress> MemberMotionProgress;
 	TMap<TWeakObjectPtr<URTSSquadMovementSubsystem>, float> GlobalSquadSpeedScales;
+	TSet<const URTSSquadMovementSubsystem*> TerminalLockedSubsystems;
 
 	float NormalizeSquadSpeedScale(float Scale)
 	{
@@ -98,6 +108,52 @@ namespace
 			}
 		}
 		return false;
+	}
+
+	// Resolves an Attack target without ever using a fog-hidden unit's live coordinates.
+	// Hidden opposing targets report TargetLost; missing/own/dead targets stay InvalidTarget.
+	bool ResolveAttackTargetChecked(UWorld* World, FName Key, FName TargetUnitKey, FVector& OutDestination, ERTSSquadOrderResult& OutFailure)
+	{
+		OutFailure = ERTSSquadOrderResult::InvalidTarget;
+		if (!World || TargetUnitKey.IsNone())
+		{
+			return false;
+		}
+		const URTSCombatSimulation* Combat = World->GetSubsystem<URTSCombatSimulation>();
+		if (!Combat)
+		{
+			return false;
+		}
+		ERTSCombatFaction GroupFaction = ERTSCombatFaction::Friendly;
+		if (!Combat->GetGroupFaction(Key, GroupFaction))
+		{
+			return false;
+		}
+		ERTSCombatFaction UnitFaction = ERTSCombatFaction::Friendly;
+		FName UnitGroup = NAME_None;
+		bool bAlive = false;
+		FVector Location = FVector::ZeroVector;
+		if (!Combat->GetUnitInfo(TargetUnitKey, UnitFaction, UnitGroup, bAlive, Location))
+		{
+			return false;
+		}
+		if (!bAlive || UnitFaction == GroupFaction)
+		{
+			return false;
+		}
+		if (Combat->IsFogOfWarActive() && !Combat->VisibleTo(GroupFaction, TargetUnitKey))
+		{
+			OutFailure = ERTSSquadOrderResult::TargetLost;
+			return false;
+		}
+		FVector Ground = FVector::ZeroVector;
+		if (Location.ContainsNaN() || !FRTSFormationPlanner::ProjectGround(*World, Location, 120.0, Ground))
+		{
+			return false;
+		}
+		OutDestination = Ground;
+		OutFailure = ERTSSquadOrderResult::Accepted;
+		return true;
 	}
 }
 
@@ -201,6 +257,17 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	{
 		return Publish(Key, Requested, EResult::Paused);
 	}
+	if (const URTSCombatSimulation* BriefingCombat = GetWorld()->GetSubsystem<URTSCombatSimulation>())
+	{
+		if (BriefingCombat->IsCampaignBriefingFrozen())
+		{
+			return Publish(Key, Requested, EResult::Paused);
+		}
+	}
+	if (TerminalLockedSubsystems.Contains(this))
+	{
+		return Publish(Key, Requested, EResult::Terminal);
+	}
 	if (const URTSCombatSimulation* Combat = GetWorld()->GetSubsystem<URTSCombatSimulation>())
 	{
 		if (Combat->IsScenarioStarted() && Combat->GetOutcome() != ERTSCombatOutcome::Ongoing)
@@ -232,7 +299,8 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	const bool bAttack = Requested.Type == ERTSSquadOrderType::Attack;
 	const bool bAttackMove = Requested.Type == ERTSSquadOrderType::AttackMove;
 	const bool bHold = Requested.Type == ERTSSquadOrderType::HoldPosition;
-	if (!bMove && !bStop && !bRetreat && !bAttack && !bAttackMove && !bHold && Requested.Type != ERTSSquadOrderType::Test)
+	const bool bEnterBuilding = Requested.Type == ERTSSquadOrderType::EnterBuilding;
+	if (!bMove && !bStop && !bRetreat && !bAttack && !bAttackMove && !bHold && !bEnterBuilding && Requested.Type != ERTSSquadOrderType::Test)
 	{
 		return Publish(Key, Requested, EResult::Unsupported);
 	}
@@ -240,6 +308,29 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	if (IsRetreating(Key))
 	{
 		return Publish(Key, Requested, EResult::Protected);
+	}
+	URTSCombatSimulation* CombatSystem = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr;
+	if (bEnterBuilding)
+	{
+		const ERTSGarrisonRequestResult GarrisonRequest = CombatSystem
+			? CombatSystem->ValidateGarrisonEnterOrder(Key, Requested.Destination)
+			: ERTSGarrisonRequestResult::Unavailable;
+		if (GarrisonRequest != ERTSGarrisonRequestResult::Ok)
+		{
+			EResult Reject = EResult::Protected;
+			switch (GarrisonRequest)
+			{
+			case ERTSGarrisonRequestResult::Disabled:
+			case ERTSGarrisonRequestResult::Unavailable: Reject = EResult::Unsupported; break;
+			case ERTSGarrisonRequestResult::Paused:
+			case ERTSGarrisonRequestResult::Briefing: Reject = EResult::Paused; break;
+			case ERTSGarrisonRequestResult::Terminal: Reject = EResult::Terminal; break;
+			case ERTSGarrisonRequestResult::Empty: Reject = EResult::NoMembers; break;
+			case ERTSGarrisonRequestResult::InvalidDestination: Reject = EResult::InvalidTarget; break;
+			default: Reject = EResult::Protected; break;
+			}
+			return Publish(Key, Requested, Reject);
+		}
 	}
 	if ((Requested.Sequence && Requested.Sequence <= Group->LastSequence) || (!Requested.Sequence && LastSequence == MAX_uint64))
 	{
@@ -250,7 +341,11 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	{
 		return Publish(Key, Requested, EResult::QueueFull);
 	}
-	if (bMove || bRetreat || bAttack || bAttackMove)
+	if (bEnterBuilding && bAppend)
+	{
+		return Publish(Key, Requested, EResult::InvalidParameters);
+	}
+	if (bMove || bRetreat || bAttack || bAttackMove || bEnterBuilding)
 	{
 		if (!FMath::IsFinite(Requested.Speed) || Requested.Speed <= 0 || Requested.Speed > 2000
 			|| !FMath::IsFinite(Requested.TimeoutSeconds) || Requested.TimeoutSeconds <= 0 || Requested.TimeoutSeconds > 120
@@ -262,9 +357,10 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	if (bAttack)
 	{
 		FVector TargetDestination;
-		if (!ResolveAttackDestination(Key, Requested.TargetUnitKey, TargetDestination))
+		ERTSSquadOrderResult AttackFailure = EResult::InvalidTarget;
+		if (!ResolveAttackTargetChecked(GetWorld(), Key, Requested.TargetUnitKey, TargetDestination, AttackFailure))
 		{
-			return Publish(Key, Requested, EResult::InvalidTarget);
+			return Publish(Key, Requested, AttackFailure);
 		}
 	}
 	else if (bMove || bRetreat || bAttackMove)
@@ -317,16 +413,42 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 	{
 		return Publish(Key, Order, EResult::Protected);
 	}
+	bool bReplacedActiveMove = false;
 	if (Group->Active.IsSet())
 	{
+		bReplacedActiveMove = !bStop && IsMovingOrderType(Group->Active->Type) && IsMovingOrderType(Order.Type);
 		FinishOrder(Key, *Group, bStop ? EResult::Stopped : EResult::Replaced);
 	}
 	if (bStop)
 	{
 		ClearMotion(*Group);
+		if (CombatSystem) { CombatSystem->NotifyGarrisonExternalOrder(Key); }
 		return Publish(Key, Order, EResult::Stopped);
 	}
-	BeginOrder(Key, *Group, Order);
+	if (bEnterBuilding && CombatSystem && !CombatSystem->BeginGarrisonEnter(Key))
+	{
+		return Publish(Key, Order, EResult::Protected);
+	}
+	const bool bStarted = BeginOrder(Key, *Group, Order);
+	if (bStarted && !bEnterBuilding && CombatSystem)
+	{
+		CombatSystem->NotifyGarrisonExternalOrder(Key);
+	}
+	else if (!bStarted && bEnterBuilding && CombatSystem)
+	{
+		CombatSystem->NotifyGarrisonEnterFailed(Key);
+	}
+	if (bStarted && bReplacedActiveMove && RTSNavLab::Mode3Active(GetWorld()))
+	{
+		RTSNavLab::MarkMode3ReplacedOrder(GetWorld(), Key, Order.Sequence);
+		for (auto& Unit : Group->Members)
+		{
+			if (AActor* MemberActor = Unit.Value.Actor.Get())
+			{
+				RTSNavLab::ResetAgentPrediction(GetWorld(), MemberActor);
+			}
+		}
+	}
 	return Feedback.Last();
 }
 
@@ -353,6 +475,17 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::CancelOrder(FName Key, uint64 Sequ
 	if (bEnding || !GetWorld() || GetWorld()->IsPaused())
 	{
 		return Publish(Key, Request, EResult::Paused);
+	}
+	if (const URTSCombatSimulation* BriefingCombat = GetWorld()->GetSubsystem<URTSCombatSimulation>())
+	{
+		if (BriefingCombat->IsCampaignBriefingFrozen())
+		{
+			return Publish(Key, Request, EResult::Paused);
+		}
+	}
+	if (TerminalLockedSubsystems.Contains(this))
+	{
+		return Publish(Key, Request, EResult::Terminal);
 	}
 	if (FGroup* Group = Squads.Find(Key))
 	{
@@ -386,6 +519,53 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::CancelOrder(FName Key, uint64 Sequ
 		return Publish(Key, Request, EResult::StaleSequence);
 	}
 	return Publish(Key, Request, EResult::UnknownGroup);
+}
+
+bool URTSSquadMovementSubsystem::IsTerminalLocked() const
+{
+	return TerminalLockedSubsystems.Contains(this);
+}
+
+void URTSSquadMovementSubsystem::LockForTerminal()
+{
+	check(IsInGameThread());
+	if (TerminalLockedSubsystems.Contains(this))
+	{
+		return;
+	}
+	TerminalLockedSubsystems.Add(this);
+	for (const FName& Key : SortedKeys(Squads))
+	{
+		FGroup* Group = Squads.Find(Key);
+		if (!Group)
+		{
+			continue;
+		}
+		for (const FRTSSquadOrder& Pending : Group->Pending)
+		{
+			Publish(Key, Pending, EResult::Cancelled);
+		}
+		Group->Pending.Reset();
+		if (Group->Active.IsSet())
+		{
+			const FRTSSquadOrder ActiveCopy = *Group->Active;
+			RTSNavLab::ClearMode3Order(GetWorld(), Key, ActiveCopy.Sequence);
+			Publish(Key, ActiveCopy, EResult::Stopped);
+			if (ActiveCopy.Type == ERTSSquadOrderType::EnterBuilding)
+			{
+				if (URTSCombatSimulation* Combat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
+				{
+					Combat->NotifyGarrisonEnterFailed(Key);
+				}
+			}
+			Group->Active.Reset();
+		}
+		Group->Elapsed = 0.0f;
+		ClearMotion(*Group);
+	}
+	ExitLanes.Reset();
+	MemberMotionProgress.Reset();
+	UE_LOG(LogRTSSquadMovement, Display, TEXT("Terminal lock: all active/pending/standby orders stopped"));
 }
 
 bool URTSSquadMovementSubsystem::IsRetreating(FName Key) const
@@ -485,40 +665,8 @@ bool URTSSquadMovementSubsystem::GetActiveOrder(FName Key, FRTSSquadOrder& OutOr
 
 bool URTSSquadMovementSubsystem::ResolveAttackDestination(FName Key, FName TargetUnitKey, FVector& OutDestination) const
 {
-	UWorld* World = GetWorld();
-	if (!World || TargetUnitKey.IsNone())
-	{
-		return false;
-	}
-	const URTSCombatSimulation* Combat = World->GetSubsystem<URTSCombatSimulation>();
-	if (!Combat)
-	{
-		return false;
-	}
-	ERTSCombatFaction GroupFaction = ERTSCombatFaction::Friendly;
-	if (!Combat->GetGroupFaction(Key, GroupFaction))
-	{
-		return false;
-	}
-	ERTSCombatFaction UnitFaction = ERTSCombatFaction::Friendly;
-	FName UnitGroup = NAME_None;
-	bool bAlive = false;
-	FVector Location = FVector::ZeroVector;
-	if (!Combat->GetUnitInfo(TargetUnitKey, UnitFaction, UnitGroup, bAlive, Location))
-	{
-		return false;
-	}
-	if (!bAlive || UnitFaction == GroupFaction)
-	{
-		return false;
-	}
-	FVector Ground = FVector::ZeroVector;
-	if (Location.ContainsNaN() || !FRTSFormationPlanner::ProjectGround(*World, Location, 120.0, Ground))
-	{
-		return false;
-	}
-	OutDestination = Ground;
-	return true;
+	ERTSSquadOrderResult Failure = ERTSSquadOrderResult::InvalidTarget;
+	return ResolveAttackTargetChecked(GetWorld(), Key, TargetUnitKey, OutDestination, Failure);
 }
 
 bool URTSSquadMovementSubsystem::BeginOrder(FName Key, FGroup& Group, const FRTSSquadOrder& Order)
@@ -532,9 +680,10 @@ bool URTSSquadMovementSubsystem::BeginOrder(FName Key, FGroup& Group, const FRTS
 	if (ActiveOrder.Type == ERTSSquadOrderType::Attack)
 	{
 		FVector TargetDestination;
-		if (!ResolveAttackDestination(Key, ActiveOrder.TargetUnitKey, TargetDestination))
+		ERTSSquadOrderResult AttackFailure = EResult::InvalidTarget;
+		if (!ResolveAttackTargetChecked(GetWorld(), Key, ActiveOrder.TargetUnitKey, TargetDestination, AttackFailure))
 		{
-			Publish(Key, Order, EResult::InvalidTarget);
+			Publish(Key, Order, AttackFailure);
 			return false;
 		}
 		ActiveOrder.Destination = TargetDestination;
@@ -566,6 +715,8 @@ void URTSSquadMovementSubsystem::ClearMotion(FGroup& Group)
 void URTSSquadMovementSubsystem::FinishOrder(FName Key, FGroup& Group, EResult Result, FName Member)
 {
 	check(Group.Active.IsSet());
+	const ERTSSquadOrderType FinishedType = Group.Active->Type;
+	RTSNavLab::ClearMode3Order(GetWorld(), Key, Group.Active->Sequence);
 	Publish(Key, *Group.Active, Result, Member);
 	Group.Active.Reset();
 	Group.bTemporaryPause = false;
@@ -574,10 +725,67 @@ void URTSSquadMovementSubsystem::FinishOrder(FName Key, FGroup& Group, EResult R
 	{
 		ClearMotion(Group);
 	}
+	if (FinishedType == ERTSSquadOrderType::EnterBuilding)
+	{
+		if (URTSCombatSimulation* Combat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
+		{
+			if (Result == EResult::Arrived) { Combat->NotifyGarrisonEnterArrived(Key); }
+			else { Combat->NotifyGarrisonEnterFailed(Key); }
+		}
+	}
 }
 
 bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TArray<FName>& MemberKeys)
 {
+	if (Group.Active.IsSet() && Group.Active->Type == ERTSSquadOrderType::EnterBuilding)
+	{
+		UWorld* GarrisonWorld = GetWorld();
+		URTSCombatSimulation* Combat = GarrisonWorld ? GarrisonWorld->GetSubsystem<URTSCombatSimulation>() : nullptr;
+		if (!Combat || MemberKeys.IsEmpty())
+		{
+			return false;
+		}
+		TArray<FVector> GarrisonSlots;
+		if (!Combat->ReserveGarrisonSlots(Key, MemberKeys, GarrisonSlots) || GarrisonSlots.Num() != MemberKeys.Num())
+		{
+			return false;
+		}
+		for (const FVector& Slot : GarrisonSlots)
+		{
+			FVector Grounded = FVector::ZeroVector;
+			if (!FRTSFormationPlanner::ProjectGround(*GarrisonWorld, Slot, 45.0, Grounded)
+				|| FMath::Abs(Grounded.Z - Slot.Z) > 8.0
+				|| !FRTSFormationPlanner::IsClear(*GarrisonWorld, Slot))
+			{
+				return false;
+			}
+		}
+		Group.Center = Combat->GetGarrisonCenter();
+		for (int32 Index = 0; Index < MemberKeys.Num(); ++Index)
+		{
+			FMember& Assigned = Group.Members.FindChecked(MemberKeys[Index]);
+			Assigned.Slot = GarrisonSlots[Index];
+		}
+		// Members closest to the west door lead the entry column (they were assigned the deepest slots).
+		const FVector DoorLocation = Combat->GetCampaignOutpostDoorLocation();
+		TArray<FName> Ranked = MemberKeys;
+		Ranked.Sort([&](const FName& A, const FName& B)
+		{
+			const FMember& MA = Group.Members.FindChecked(A);
+			const FMember& MB = Group.Members.FindChecked(B);
+			const double DA = FVector::DistSquared2D(MA.Actor->GetActorLocation(), DoorLocation);
+			const double DB = FVector::DistSquared2D(MB.Actor->GetActorLocation(), DoorLocation);
+			if (DA != DB) { return DA < DB; }
+			const double SA = FVector::DistSquared2D(MA.Actor->GetActorLocation(), *MA.Slot);
+			const double SB = FVector::DistSquared2D(MB.Actor->GetActorLocation(), *MB.Slot);
+			return SA == SB ? FNameLexicalLess()(A, B) : SA < SB;
+		});
+		for (int32 Rank = 0; Rank < Ranked.Num(); ++Rank)
+		{
+			Group.Members.FindChecked(Ranked[Rank]).PriorityRank = Rank;
+		}
+		return true;
+	}
 	FVector Centroid = FVector::ZeroVector;
 	for (FName MemberKey : MemberKeys)
 	{
@@ -967,6 +1175,13 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 {
 	AActor* Actor = Member.Actor.Get();
 	check(Actor && Member.Slot.IsSet() && Member.Path.IsValidIndex(Member.Waypoint));
+	if (RTSNavLab::OrcaEnabled(GetWorld()))
+	{
+		RTSNavLab::CountOrcaMemberCall(GetWorld());
+	}
+	const TPair<FName, FName>* SelfMembership = Membership.Find(Actor);
+	const bool bMode3ReplacedFallback = SelfMembership && SelfGroup.Active.IsSet()
+		&& RTSNavLab::IsMode3ReplacedFallback(GetWorld(), SelfMembership->Key, SelfGroup.Active->Sequence);
 	const FVector From = Actor->GetActorLocation();
 	Member.bCoordinatedWait = false;
 	if (Member.bHasCorridorPrev && DeltaTime > 0.0f)
@@ -1080,12 +1295,12 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 	bool bBlockedByObstacle = false;
 	bool bBlockedByMoving = false;
 	bool bBlockedByStatic = false;
-	const auto TryStep = [&](const FVector& Direction)
+	const auto TryMoveDelta = [&](const FVector& Delta, const FVector& Direction)
 	{
 		bBlockedByObstacle = false;
 		bBlockedByMoving = false;
 		bBlockedByStatic = false;
-		FVector Next = From + Direction * Step;
+		FVector Next = From + Delta;
 		if (!FRTSFormationPlanner::ProjectGround(World, Next, FRTSFormationPlanner::MaxStep, Next)
 			|| !FRTSFormationPlanner::CanStep(World, From, Next))
 		{
@@ -1125,6 +1340,10 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 			}
 		}
 		return Actor->SetActorLocationAndRotation(Next, Direction.Rotation(), true);
+	};
+	const auto TryStep = [&](const FVector& Direction)
+	{
+		return TryMoveDelta(Direction * Step, Direction);
 	};
 	const auto DiagBranch = [&](const TCHAR* Tag)
 	{
@@ -1213,6 +1432,234 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 					Member.SideSeconds = 0.34f;
 					Member.bCoordinatedWait = true;
 					return true;
+				}
+			}
+		}
+	}
+	if (RTSNavLab::OrcaEnabled(&World))
+	{
+		const int32 NavMode = RTSNavLab::GetMode(&World);
+		if (NavMode == 2)
+		{
+			const double SubstepDt = FMath::Max(static_cast<double>(DeltaTime), 1e-4);
+			const double PreferredSpeed = Step / SubstepDt;
+			const FVector PreferredVel2D(Forward.X * PreferredSpeed, Forward.Y * PreferredSpeed, 0.0);
+			FVector SnapshotPos, SnapshotVel;
+			if (!RTSNavLab::SnapshotOf(&World, Actor, SnapshotPos, SnapshotVel))
+			{
+				RTSNavLab::CountOrcaBypassNoSnapshot(&World);
+			}
+			else if (PreferredSpeed <= 1e-3)
+			{
+				RTSNavLab::CountOrcaBypassZeroPref(&World);
+			}
+			else
+			{
+				TArray<RTSNavLab::FOrcaNeighbor> Neighbors;
+				for (const auto& Pair : Membership)
+				{
+					const AActor* Other = Pair.Key.Get();
+					if (!Other || Other == Actor)
+					{
+						continue;
+					}
+					FVector OtherPos, OtherVel;
+					if (!RTSNavLab::SnapshotOf(&World, Other, OtherPos, OtherVel))
+					{
+						continue;
+					}
+					if (FMath::Abs(OtherPos.Z - From.Z) > 140.0)
+					{
+						continue;
+					}
+					const FGroup* OtherGroup = Squads.Find(Pair.Value.Key);
+					const FMember* OtherMember = OtherGroup ? OtherGroup->Members.Find(Pair.Value.Value) : nullptr;
+					bool bStaticNonYielding = true;
+					if (OtherGroup && OtherGroup->Active.IsSet() && OtherGroup->Active->Type != ERTSSquadOrderType::HoldPosition
+						&& OtherMember && !OtherMember->bArrived)
+					{
+						bStaticNonYielding = false;
+					}
+					RTSNavLab::FOrcaNeighbor Neighbor;
+					Neighbor.Pos = OtherPos;
+					Neighbor.Vel = bStaticNonYielding ? FVector::ZeroVector : OtherVel;
+					Neighbor.Responsibility = bStaticNonYielding ? 1.0 : 0.5;
+					Neighbors.Add(Neighbor);
+				}
+				FVector SolvedVel;
+				const RTSNavLab::EOrcaSolveStatus OrcaStatus = RTSNavLab::SolveOrca(&World, From, PreferredVel2D, SubstepDt,
+					Neighbors, FRTSFormationPlanner::Radius, 1.0, SolvedVel);
+				if (OrcaStatus == RTSNavLab::EOrcaSolveStatus::FeasibleChanged)
+				{
+					const FVector OrcaDelta(SolvedVel.X * SubstepDt, SolvedVel.Y * SubstepDt, 0.0);
+					if (OrcaDelta.SizeSquared2D() < 1e-4)
+					{
+						RTSNavLab::CountOrcaFallbackZero(&World);
+					}
+					else
+					{
+						const FVector MoveDir = OrcaDelta.GetSafeNormal2D();
+						if (TryMoveDelta(OrcaDelta, MoveDir))
+						{
+							RTSNavLab::RecordOrcaApplied(&World, PreferredVel2D, SolvedVel, OrcaDelta, Step);
+							return true;
+						}
+						RTSNavLab::CountOrcaSafetyFallback(&World);
+					}
+				}
+			}
+		}
+		else if (NavMode == 3 && bMode3ReplacedFallback)
+		{
+			// Replacement of an active move keeps the original route, yield and precise homing;
+			// this order-local fallback never changes the normal V2 ORCA path for other orders.
+			RTSNavLab::CountMode3ReplacedAvoidFallback(&World);
+		}
+		else if (NavMode == 3)
+		{
+			// Hybrid V2: controlled channels and final slot homing stay on the original channel zipper /
+			// precise convergence. ORCA only handles open-ground cross-team collision risk.
+			const FExitLane* MyLane = ExitLanes.Find(Actor);
+			const bool bControlledChannel = MyLane != nullptr || RTSNavLab::IsNarrowLocation(World, From, Forward);
+			const bool bNearSlot = Member.Slot.IsSet()
+				&& FVector::DistSquared2D(From, *Member.Slot) <= FMath::Square(BodySeparation * 1.5);
+			if (bControlledChannel)
+			{
+				RTSNavLab::CountMode3Channel(&World);
+			}
+			else if (bNearSlot)
+			{
+				RTSNavLab::CountMode3Homing(&World);
+			}
+			else
+			{
+				const double SubstepDt = FMath::Max(static_cast<double>(DeltaTime), 1e-4);
+				const double PreferredSpeed = Step / SubstepDt;
+				const FVector PreferredVel2D(Forward.X * PreferredSpeed, Forward.Y * PreferredSpeed, 0.0);
+				FVector SnapshotPos, SnapshotVel;
+				if (!RTSNavLab::SnapshotOf(&World, Actor, SnapshotPos, SnapshotVel))
+				{
+					RTSNavLab::CountOrcaBypassNoSnapshot(&World);
+				}
+				else if (PreferredSpeed <= 1e-3)
+				{
+					RTSNavLab::CountOrcaBypassZeroPref(&World);
+				}
+				else
+				{
+					const double Horizon = 1.0;
+					const double Combined = FMath::Max(2.0 * FRTSFormationPlanner::Radius, 1.0);
+					const double CombinedSq = Combined * Combined;
+					const FVector SelfDir = Forward.GetSafeNormal2D();
+					const FVector SelfSide(-SelfDir.Y, SelfDir.X, 0.0);
+					TArray<RTSNavLab::FOrcaNeighbor> Neighbors;
+					for (const auto& Pair : Membership)
+					{
+						const AActor* Other = Pair.Key.Get();
+						if (!Other || Other == Actor)
+						{
+							continue;
+						}
+						const FGroup* OtherGroup = Squads.Find(Pair.Value.Key);
+						if (!OtherGroup || OtherGroup == &SelfGroup)
+						{
+							continue;
+						}
+						const FMember* OtherMember = OtherGroup->Members.Find(Pair.Value.Value);
+						if (!OtherGroup->Active.IsSet() || OtherGroup->Active->Type == ERTSSquadOrderType::HoldPosition
+							|| !OtherMember || OtherMember->bArrived)
+						{
+							continue;
+						}
+						FVector OtherPos, OtherVel;
+						if (!RTSNavLab::SnapshotOf(&World, Other, OtherPos, OtherVel))
+						{
+							continue;
+						}
+						if (FMath::Abs(OtherPos.Z - From.Z) > 140.0)
+						{
+							continue;
+						}
+						// Stationary neighbours stay with the original hard safety / obstacle avoidance;
+						// they never force full ORCA responsibility and cannot stall the solve.
+						if (OtherVel.SizeSquared2D() <= 1.0)
+						{
+							continue;
+						}
+						const FVector RelPos = (OtherPos - From) * FVector(1, 1, 0);
+						const FVector OtherDir = OtherVel.GetSafeNormal2D();
+						const double DirDot = FVector::DotProduct(SelfDir, OtherDir);
+						const double Lateral = FMath::Abs(FVector::DotProduct(RelPos, SelfSide));
+						// Same-direction lane following is handled by the original column/yield logic.
+						if (DirDot > 0.65 && Lateral <= BodySeparation)
+						{
+							continue;
+						}
+						// Linear relative-motion closest approach inside the finite horizon; moving-away
+						// pairs have their minimum at t=0 and are filtered out here as well.
+						const FVector RelVel = OtherVel - PreferredVel2D;
+						const double RelVelSq = RelVel.SizeSquared2D();
+						double T = 0.0;
+						if (RelVelSq > 1e-9)
+						{
+							T = FMath::Clamp(-FVector::DotProduct(RelPos, RelVel) / RelVelSq, 0.0, Horizon);
+						}
+						const FVector Closest = RelPos + RelVel * T;
+						if (Closest.SizeSquared2D() >= CombinedSq)
+						{
+							continue;
+						}
+						RTSNavLab::FOrcaNeighbor Neighbor;
+						Neighbor.Pos = OtherPos;
+						Neighbor.Vel = OtherVel;
+						Neighbor.Responsibility = 0.5;
+						Neighbors.Add(Neighbor);
+					}
+					if (Neighbors.IsEmpty())
+					{
+						RTSNavLab::CountMode3NoRisk(&World);
+					}
+					else
+					{
+						RTSNavLab::CountMode3OrcaSolve(&World);
+						FVector SolvedVel;
+						const RTSNavLab::EOrcaSolveStatus OrcaStatus = RTSNavLab::SolveOrca(&World, From, PreferredVel2D, SubstepDt,
+							Neighbors, FRTSFormationPlanner::Radius, Horizon, SolvedVel);
+						if (OrcaStatus == RTSNavLab::EOrcaSolveStatus::FeasibleChanged)
+						{
+							RTSNavLab::CountMode3OrcaChanged(&World);
+							const FVector OrcaDelta(SolvedVel.X * SubstepDt, SolvedVel.Y * SubstepDt, 0.0);
+							if (OrcaDelta.SizeSquared2D() < 1e-4)
+							{
+								RTSNavLab::CountOrcaFallbackZero(&World);
+								RTSNavLab::CountMode3OrcaFallback(&World);
+							}
+							else
+							{
+								const FVector MoveDir = OrcaDelta.GetSafeNormal2D();
+								const FVector BeforeLocation = Actor->GetActorLocation();
+								if (TryMoveDelta(OrcaDelta, MoveDir))
+								{
+									const FVector AfterLocation = Actor->GetActorLocation();
+									const double MeasuredDisp = FVector::Dist2D(BeforeLocation, AfterLocation);
+									RTSNavLab::RecordOrcaApplied(&World, PreferredVel2D, SolvedVel, OrcaDelta, Step);
+									RTSNavLab::RecordMode3OrcaApplied(&World, MeasuredDisp, OrcaDelta.Size2D());
+									return true;
+								}
+								RTSNavLab::CountOrcaSafetyFallback(&World);
+								RTSNavLab::CountMode3OrcaFallback(&World);
+							}
+						}
+						else if (OrcaStatus == RTSNavLab::EOrcaSolveStatus::Infeasible)
+						{
+							RTSNavLab::CountMode3OrcaInfeasible(&World);
+							RTSNavLab::CountMode3OrcaFallback(&World);
+						}
+						else
+						{
+							RTSNavLab::CountMode3OrcaUnchanged(&World);
+						}
+					}
 				}
 			}
 		}
@@ -1485,6 +1932,7 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 					{
 						NewPath.Add(Member.Path[I]);
 					}
+								if (RTSNavLab::NavEnabled(&World) && !bMode3ReplacedFallback) { RTSNavLab::CountNavBypassLocalDetour(&World); }
 								Member.Path = MoveTemp(NewPath);
 					Member.Waypoint = 0;
 					Member.BestDistance = TNumericLimits<double>::Max();
@@ -1963,11 +2411,25 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		Group.Pending.RemoveAt(0);
 		if (BeginOrder(Key, Group, Next))
 		{
+			if (Next.Type != ERTSSquadOrderType::EnterBuilding)
+			{
+				if (URTSCombatSimulation* Combat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
+				{
+					Combat->NotifyGarrisonExternalOrder(Key);
+				}
+			}
 			break;
 		}
 	}
 	if (!Group.Active.IsSet())
 	{
+		if (const URTSCombatSimulation* Combat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
+		{
+			if (Combat->IsGroupGarrisonActive(Key))
+			{
+				return;
+			}
+		}
 		AdvanceStandby(Key, Group, DeltaTime);
 		return;
 	}
@@ -1985,6 +2447,8 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 	{
 		return;
 	}
+	const bool bOrderNavFallback = RTSNavLab::IsMode3ReplacedFallback(GetWorld(), Key, Group.Active->Sequence);
+	const bool bAllowOrderNav = RTSNavLab::NavEnabled(GetWorld()) && !bOrderNavFallback;
 	Group.Elapsed += DeltaTime;
 	if (Group.Elapsed >= Group.Active->TimeoutSeconds)
 	{
@@ -2018,6 +2482,42 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		}
 		FinishOrder(Key, Group, EResult::TimedOut);
 		return;
+	}
+	// P6 exterior outpost automatic west door: orders whose members must cross between the outpost interior and outside
+	// (EnterBuilding, leave/withdraw, R retreat, new orders) renew the open request and wait until fully open before planning paths.
+	if (URTSCombatSimulation* DoorCombat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
+	{
+		const ERTSSquadOrderType DoorOrderType = Group.Active->Type;
+		const bool bDoorOrderRelevant = DoorOrderType == ERTSSquadOrderType::Move || DoorOrderType == ERTSSquadOrderType::EnterBuilding
+			|| DoorOrderType == ERTSSquadOrderType::Attack || DoorOrderType == ERTSSquadOrderType::AttackMove
+			|| DoorOrderType == ERTSSquadOrderType::Retreat;
+		if (bDoorOrderRelevant && DoorCombat->IsCampaignOutpostDoorActive())
+		{
+			bool bNeedsDoor = false;
+			for (const auto& MemberPair : Group.Members)
+			{
+				const AActor* MemberActor = MemberPair.Value.Actor.Get();
+				if (!MemberActor)
+				{
+					continue;
+				}
+				const FVector Start = MemberActor->GetActorLocation();
+				const FVector Goal = MemberPair.Value.Slot.IsSet() ? *MemberPair.Value.Slot : Group.Active->Destination;
+				if (DoorCombat->IsPointInsideCampaignOutpost(Start) != DoorCombat->IsPointInsideCampaignOutpost(Goal))
+				{
+					bNeedsDoor = true;
+					break;
+				}
+			}
+			if (bNeedsDoor)
+			{
+				DoorCombat->RequestCampaignOutpostDoor(Key);
+				if (!DoorCombat->IsCampaignOutpostDoorFullyOpen())
+				{
+					return;
+				}
+			}
+		}
 	}
 	const TArray<FName> Keys = SortedKeys(Group.Members);
 	if (!Group.Center.IsSet() && !ReserveSlots(Key, Group, Keys))
@@ -2126,6 +2626,10 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 			if (PathBudget > 0 && (Member.Path.IsEmpty() || Member.BlockedSeconds >= 2.0f || !Member.bRetried || bWaypointBlocked))
 			{
 				--PathBudget;
+				if (bOrderNavFallback && RTSNavLab::NavEnabled(GetWorld()))
+				{
+					RTSNavLab::CountMode3ReplacedNavFallback(GetWorld());
+				}
 				Member.bRetried |= !Member.Path.IsEmpty();
 				if (PathProgress)
 				{
@@ -2242,6 +2746,14 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 							}
 							Member.Path.Add(*Member.Slot);
 							bViaLane = true;
+							if (bAllowOrderNav)
+							{
+								TArray<FVector> NavPath;
+								if (RTSNavLab::TryBuildNavCorridorPath(*GetWorld(), StartFeet, Member.Path, NavPath))
+								{
+									Member.Path = MoveTemp(NavPath);
+								}
+							}
 						}
 					}
 					if (!bViaLane)
@@ -2249,18 +2761,47 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 						FVector Turn = *Group.Center - Route->Axis * FRTSFormationPlanner::Spacing;
 						if (FVector::DotProduct(Turn - StartFeet, Route->Axis) > ArrivalDistance
 							&& FRTSFormationPlanner::ProjectGround(*GetWorld(), Turn, 48.0, Turn)
-							&& FRTSFormationPlanner::CanStep(*GetWorld(), Turn, *Member.Slot)
-							&& FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, Turn, Member.Path))
+							&& FRTSFormationPlanner::CanStep(*GetWorld(), Turn, *Member.Slot))
 						{
-							Member.Path.Add(*Member.Slot);
-							bViaLane = true;
+							bool bRouted = false;
+							if (bAllowOrderNav)
+							{
+								TArray<FVector> Corners;
+								Corners.Add(Turn);
+								Corners.Add(*Member.Slot);
+								TArray<FVector> NavPath;
+								if (RTSNavLab::TryBuildNavCorridorPath(*GetWorld(), StartFeet, Corners, NavPath))
+								{
+									Member.Path = MoveTemp(NavPath);
+									bRouted = true;
+								}
+							}
+							if (!bRouted && FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, Turn, Member.Path))
+							{
+								Member.Path.Add(*Member.Slot);
+								bRouted = true;
+							}
+							if (bRouted) { bViaLane = true; }
 						}
 					}
 				}
-				if (!bViaLane && !FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, *Member.Slot, Member.Path))
+				if (!bViaLane)
 				{
-					FinishOrder(Key, Group, EResult::NoPath, MemberKey);
-					return;
+					bool bRouted = false;
+					if (bAllowOrderNav)
+					{
+						TArray<FVector> NavPath;
+						if (RTSNavLab::TryBuildNavPath(*GetWorld(), StartFeet, *Member.Slot, NavPath))
+						{
+							Member.Path = MoveTemp(NavPath);
+							bRouted = true;
+						}
+					}
+					if (!bRouted && !FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, *Member.Slot, Member.Path))
+					{
+						FinishOrder(Key, Group, EResult::NoPath, MemberKey);
+						return;
+					}
 				}
 			}
 		}
@@ -2358,7 +2899,11 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 					}
 				}
 			}
-			if (bHoldForMerge) { Member.bCoordinatedWait = true; }
+			if (bHoldForMerge)
+			{
+				Member.bCoordinatedWait = true;
+				if (RTSNavLab::OrcaEnabled(GetWorld())) { RTSNavLab::CountOrcaBypassHold(GetWorld()); }
+			}
 			else { AdvanceMember(Member, Group, Group.Active->Speed * Group.SpeedScale * GetGlobalSquadSpeedScale(this), DeltaTime); }
 			if (MovingActor)
 			{
@@ -2446,9 +2991,16 @@ void URTSSquadMovementSubsystem::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 	UWorld* World = GetWorld();
-	if (bEnding || !World || !World->HasBegunPlay() || World->IsPaused() || DeltaTime <= 0)
+	if (bEnding || !World || !World->HasBegunPlay() || World->IsPaused() || DeltaTime <= 0 || TerminalLockedSubsystems.Contains(this))
 	{
 		return;
+	}
+	if (const URTSCombatSimulation* BriefingCombat = World->GetSubsystem<URTSCombatSimulation>())
+	{
+		if (BriefingCombat->IsCampaignBriefingFrozen())
+		{
+			return;
+		}
 	}
 	if (!bDiscovered)
 	{
@@ -2517,6 +3069,7 @@ void URTSSquadMovementSubsystem::Tick(float DeltaTime)
 	}
 	for (int32 Step = 0; Step < SubstepCount; ++Step)
 	{
+		RTSNavLab::BeginSubstep(World, SubstepDelta, Membership);
 		for (FName Key : SquadKeys)
 		{
 			if (FGroup* Group = Squads.Find(Key))
@@ -2524,6 +3077,11 @@ void URTSSquadMovementSubsystem::Tick(float DeltaTime)
 				AdvanceGroup(Key, *Group, SubstepDelta, PathBudget);
 			}
 		}
+	}
+	// Publish only after every group has advanced, never from a partial substep.
+	if (URTSCombatSimulation* Sight = World->GetSubsystem<URTSCombatSimulation>())
+	{
+		Sight->SyncFogContacts();
 	}
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 	TickSquadDevProbe(*this, DeltaTime);
@@ -2560,6 +3118,8 @@ void URTSSquadMovementSubsystem::ResetState()
 	ExitLanes.Reset();
 	MemberMotionProgress.Reset();
 	GlobalSquadSpeedScales.Remove(this);
+	TerminalLockedSubsystems.Remove(this);
+	RTSNavLab::Reset(GetWorld());
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 	ResetSquadDevProbe();
 	ResetP2Probe();
@@ -2898,6 +3458,7 @@ namespace
 	void DevFinish(UWorld* World, const FString& Summary, bool bPass)
 	{
 		DevPrint(World, FString::Printf(TEXT("RTS TEST %s %s %s"), *GDev.Label, bPass ? TEXT("PASS") : TEXT("FAIL"), *Summary));
+		RTSNavLab::PrintReport(World, TEXT("TEST"));
 		GDev.bActive = false;
 	}
 

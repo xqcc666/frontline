@@ -38,6 +38,14 @@ public:
 	bool IsCombatMember() const { return bCombatMember; }
 	ERTSCombatFaction GetCombatFaction() const { return CombatFaction; }
 	bool IsCombatAlive() const { return bCombatAlive; }
+	// P5 fog presentation: hide/show only visual parts, shadows and the ECC_Visibility click response.
+	// Never hides the actor itself; restores only what this call changed.
+	void SetCombatFogHidden(bool bHide);
+	bool IsCombatFogHidden() const;
+	int32 GetVisualPartCount() const;
+	int32 GetVisibleVisualPartCount() const;
+	int32 GetShadowCastingPartCount() const;
+	bool IsClickVisibilityBlocked() const;
 	void SetCombatAlive(bool bAlive);
 	void NotifyCombatShot();
 	void NotifyCombatHit();
