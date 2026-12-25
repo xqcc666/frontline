@@ -68,6 +68,33 @@ struct FRTSSquadQueueSnapshot
 	TArray<FRTSSquadOrder> Ordered;
 };
 
+// Plain C++ (non-reflected) ORCA bridge types; no UObject layout change.
+enum class ERTSSquadOrcaStatus : uint8 { FeasibleUnchanged, FeasibleChanged, Infeasible };
+
+struct FRTSSquadOrcaNeighbor
+{
+	FVector Position = FVector::ZeroVector;
+	FVector Velocity = FVector::ZeroVector;
+	double Responsibility = 0.5;
+};
+
+struct FRTSSquadOrcaRequest
+{
+	FVector Position = FVector::ZeroVector;
+	FVector PreferredVelocity = FVector::ZeroVector;
+	double DeltaSeconds = 0.05;
+	double Radius = FRTSFormationPlanner::Radius;
+	double TimeHorizon = 1.0;
+	TArray<FRTSSquadOrcaNeighbor> Neighbors;
+};
+
+struct FRTSSquadOrcaResult
+{
+	bool bExecuted = false;
+	ERTSSquadOrcaStatus Status = ERTSSquadOrcaStatus::FeasibleUnchanged;
+	FVector Velocity = FVector::ZeroVector;
+};
+
 UCLASS()
 class FRONTLINE_API URTSSquadMovementSubsystem : public UTickableWorldSubsystem
 {
@@ -87,6 +114,10 @@ public:
 	bool IsTerminalLocked() const;
 	bool IsRetreating(FName Group) const;
 	bool IsRetreating() const;
+	/** True if a group entry exists in movement state, even when it has no members. */
+	bool HasGroup(FName Group) const;
+	/** Removes a group only when it has no members, active/pending orders, center, sequence or other prior state. */
+	bool RemoveEmptyGroupIfPristine(FName Group);
 	void SetSquadSpeedScale(FName Group, float Scale);
 	void SetSquadSpeedScale(float Scale);
 	TArray<FRTSSquadMemberState> GetMembers(FName Group) const;
@@ -94,6 +125,8 @@ public:
 	bool TryGetQueueSnapshot(FName Group, FRTSSquadQueueSnapshot& OutSnapshot) const;
 	bool GetActiveOrder(FName Group, FRTSSquadOrder& OutOrder) const;
 	TArray<FRTSSquadFeedback> GetRecentFeedback() const { return Feedback; }
+	// Thin static bridge to the existing RTSNavLab::SolveOrca body. Not reflected; mutates existing NavLab stats for World.
+	static FRTSSquadOrcaResult SolveOrcaStep(UWorld* World, const FRTSSquadOrcaRequest& Request);
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(URTSSquadMovementSubsystem, STATGROUP_Tickables); }
 	virtual void OnWorldEndPlay(UWorld& InWorld) override;
@@ -130,6 +163,27 @@ private:
 		float StandbyHold = 0.0f;
 		float StandbyCooldown = 0.0f;
 		float StandbyStuck = 0.0f;
+		// Last adopted non-zero infantry move heading; later stationary substeps finish facing at limited turn rate.
+		bool bPendingFace = false;
+		float PendingFaceYaw = 0.0f;
+		// Vehicle finite turn-time credit per no-translation phase; reset only by real displacement or a new order/ClearMotion.
+		float VehTurnCreditUsedDeg = 0.0f;
+		FVector VehTurnCreditAnchor = FVector::ZeroVector;
+		bool bVehTurnCreditAnchorSet = false;
+		// Turn-rate telemetry (RTS.Turn.*): current continuous turn; reset by ClearMotion.
+		bool bTurnActive = false;
+		float TurnStartYaw = 0.0f;
+		float TurnTargetYaw = 0.0f;
+		float TurnLastYaw = 0.0f;
+		float TurnRateDeg = 0.0f;
+		float TurnDuration = 0.0f;
+		float TurnMaxStepDeg = 0.0f;
+		float TurnOverBudgetDeg = 0.0f;
+		float TurnMaxDrift = 0.0f;
+		FVector TurnStartPos = FVector::ZeroVector;
+		FVector TurnLastPos = FVector::ZeroVector;
+		FName TurnGroupKey;
+		FName TurnMemberKey;
 	};
 	struct FGroup
 	{

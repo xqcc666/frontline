@@ -6,6 +6,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
+#include "../Vehicles/RTSVehicleLab.h"
 
 namespace
 {
@@ -61,6 +62,26 @@ ARTSSelectionMember::ARTSSelectionMember()
 			Component->SetMaterial(0, Tint.Object);
 			TeamParts.Add(Component);
 		}
+		HumanoidParts.Add(Component);
+	};
+	const auto HiddenExtraPart = [this, Feet](const TCHAR* Name, UStaticMesh* Mesh, FVector Location, FVector Scale, bool bTeam, FRotator Rotation)
+	{
+		UStaticMeshComponent* Component = CreateDefaultSubobject<UStaticMeshComponent>(FName(Name));
+		Component->SetupAttachment(Feet);
+		Component->SetStaticMesh(Mesh);
+		Component->SetRelativeLocationAndRotation(Location, Rotation);
+		Component->SetRelativeScale3D(Scale);
+		Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Component->SetGenerateOverlapEvents(false);
+		Component->SetCanEverAffectNavigation(false);
+		Component->SetMaterial(0, Tint.Object);
+		if (bTeam)
+		{
+			TeamParts.Add(Component);
+		}
+		AntiArmorParts.Add(Component);
+		Component->SetVisibility(false);
+		Component->SetCastShadow(false);
 	};
 
 	// Enlarged tabletop figurine: rounded head, shoulder pads and segmented limbs.
@@ -75,6 +96,12 @@ ARTSSelectionMember::ARTSSelectionMember()
 	Part(TEXT("RightLeg"), Cube.Object, {-4, 40, 96}, {0.66, 0.53, 1.27}, true);
 	Part(TEXT("LeftBoot"), Cube.Object, {12, -40, 30}, {0.98, 0.61, 0.29}, false);
 	Part(TEXT("RightBoot"), Cube.Object, {12, 40, 30}, {0.98, 0.61, 0.29}, false);
+
+	// P8 anti-armor shoulder launcher: hidden unless the member is initialized as AntiArmorInfantry.
+	HiddenExtraPart(TEXT("LauncherTube"), Cylinder.Object, {20, 102, 292}, {0.26, 0.26, 1.90}, true, FRotator(-78.0, 0.0, 0.0));
+	HiddenExtraPart(TEXT("LauncherMuzzle"), Cylinder.Object, {113, 102, 312}, {0.36, 0.36, 0.18}, false, FRotator(-78.0, 0.0, 0.0));
+	HiddenExtraPart(TEXT("LauncherRear"), Cylinder.Object, {-72, 102, 272}, {0.33, 0.33, 0.16}, false, FRotator(-78.0, 0.0, 0.0));
+	ActiveVisualParts = HumanoidParts;
 }
 
 bool ARTSSelectionMember::InitializeSelectionMember(FName InMemberKey, FName InGroupKey, FLinearColor TeamColor)
@@ -107,7 +134,7 @@ bool ARTSSelectionMember::InitializeSelectionMember(FName InMemberKey, FName InG
 	return true;
 }
 
-bool ARTSSelectionMember::InitializeCombatMember(FName InMemberKey, FName InGroupKey, FLinearColor TeamColor, ERTSCombatFaction InFaction)
+bool ARTSSelectionMember::InitializeCombatMember(FName InMemberKey, FName InGroupKey, FLinearColor TeamColor, ERTSCombatFaction InFaction, ERTSCombatMemberRole InRole)
 {
 	if (bCombatMember)
 	{
@@ -118,9 +145,228 @@ bool ARTSSelectionMember::InitializeCombatMember(FName InMemberKey, FName InGrou
 		return false;
 	}
 	CombatFaction = InFaction;
+	CombatRole = InRole;
 	bCombatMember = true;
 	bCombatAlive = true;
+	if (CombatRole == ERTSCombatMemberRole::AntiArmorInfantry)
+	{
+		for (UStaticMeshComponent* Part : AntiArmorParts)
+		{
+			if (Part)
+			{
+				Part->SetVisibility(true, false);
+				Part->SetCastShadow(true);
+			}
+		}
+		ActiveVisualParts = HumanoidParts;
+		ActiveVisualParts.Append(AntiArmorParts);
+	}
+	else if (CombatRole == ERTSCombatMemberRole::ArmoredVehicle)
+	{
+		// Vehicle: hide/disable the humanoid stand-in entirely; the P8 vehicle model is built in BeginPlay.
+		for (UStaticMeshComponent* Part : HumanoidParts)
+		{
+			if (Part)
+			{
+				Part->SetVisibility(false, false);
+				Part->SetCastShadow(false);
+			}
+		}
+		ActiveVisualParts.Reset();
+		TurretYawWorldDeg = GetActorRotation().Yaw;
+		TurretAimYawWorldDeg = TurretYawWorldDeg;
+	}
 	return true;
+}
+
+void ARTSSelectionMember::BeginPlay()
+{
+	Super::BeginPlay();
+	if (bCombatMember && CombatRole == ERTSCombatMemberRole::ArmoredVehicle && !bVehicleVisualBuilt)
+	{
+		BuildVehicleVisual();
+	}
+}
+
+bool ARTSSelectionMember::BuildVehicleVisual()
+{
+	if (bVehicleVisualBuilt || !IsArmoredVehicle())
+	{
+		return bVehicleVisualBuilt;
+	}
+	USceneComponent* SceneRoot = GetRootComponent();
+	if (!SceneRoot)
+	{
+		return false;
+	}
+	const FRTSVehicleVisualStyle Style = CombatFaction == ERTSCombatFaction::Enemy
+		? FRTSVehicleVisualBuilder::MakeEnemyCombatStyle()
+		: FRTSVehicleVisualBuilder::MakeFriendlyCombatStyle();
+	FRTSVehicleVisualParts Built;
+	if (!FRTSVehicleVisualBuilder::Build(this, SceneRoot, Style, false, Built) || !Built.bSuccess)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[P8Combat] vehicle visual build failed for %s"), *GetSelectionMemberKey().ToString());
+		return false;
+	}
+	VehicleVisualParts.Reset();
+	for (UStaticMeshComponent* Part : Built.Parts)
+	{
+		if (Part)
+		{
+			Part->SetCastShadow(true);
+			VehicleVisualParts.Add(Part);
+		}
+	}
+	VehicleMaterials.Reset();
+	for (UMaterialInstanceDynamic* Material : Built.Materials)
+	{
+		if (Material)
+		{
+			VehicleMaterials.Add(Material);
+		}
+	}
+	VehicleTurretRoot = Built.TurretRoot;
+	VehicleBarrelPivot = Built.BarrelPivot;
+	ActiveVisualParts = VehicleVisualParts;
+	TurretYawWorldDeg = GetActorRotation().Yaw;
+	TurretAimYawWorldDeg = TurretYawWorldDeg;
+	BarrelPitchDeg = 0.0f;
+	BarrelAimPitchDeg = 0.0f;
+	bTurretHasAim = false;
+	bVehicleVisualBuilt = true;
+	ApplyVehicleTurretTransform();
+	if (UCapsuleComponent* Click = FindClickCapsule(*this))
+	{
+		Click->SetRelativeLocation(FVector(0.0, 0.0, 150.0));
+		Click->InitCapsuleSize(200.0f, 150.0f);
+	}
+	return true;
+}
+
+float ARTSSelectionMember::GetHullYawWorld() const
+{
+	return GetActorRotation().Yaw;
+}
+
+FVector ARTSSelectionMember::GetHullForwardWorld() const
+{
+	return GetActorForwardVector();
+}
+
+float ARTSSelectionMember::GetTurretYawWorld() const
+{
+	return TurretYawWorldDeg;
+}
+
+float ARTSSelectionMember::GetTurretRelativeYaw() const
+{
+	return FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, TurretYawWorldDeg);
+}
+
+float ARTSSelectionMember::GetBarrelPitch() const
+{
+	return BarrelPitchDeg;
+}
+
+FVector ARTSSelectionMember::GetMuzzleWorldLocation() const
+{
+	if (VehicleBarrelPivot)
+	{
+		return VehicleBarrelPivot->GetComponentTransform().TransformPosition(FVector(245.0f, 0.0f, 0.0f));
+	}
+	const FVector Loc = GetActorLocation();
+	const float YawRad = FMath::DegreesToRadians(TurretYawWorldDeg);
+	return Loc + FVector(FMath::Cos(YawRad) * 245.0f, FMath::Sin(YawRad) * 245.0f, 176.0f);
+}
+
+void ARTSSelectionMember::ApplyVehicleTurretTransform()
+{
+	if (!IsArmoredVehicle())
+	{
+		return;
+	}
+	if (VehicleTurretRoot)
+	{
+		VehicleTurretRoot->SetRelativeRotation(FRotator(0.0, FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, TurretYawWorldDeg), 0.0));
+	}
+	if (VehicleBarrelPivot)
+	{
+		VehicleBarrelPivot->SetRelativeRotation(FRotator(BarrelPitchDeg, 0.0, 0.0));
+	}
+}
+
+void ARTSSelectionMember::TickVehicleTurret(float DeltaSeconds)
+{
+	if (!IsArmoredVehicle() || !VehicleTurretRoot || !VehicleBarrelPivot)
+	{
+		return;
+	}
+	if (bTurretHasAim)
+	{
+		const float YawDelta = FMath::FindDeltaAngleDegrees(TurretYawWorldDeg, TurretAimYawWorldDeg);
+		const float MaxYawStep = TurretTurnRateDeg * DeltaSeconds;
+		TurretYawWorldDeg = FMath::UnwindDegrees(TurretYawWorldDeg + FMath::Clamp(YawDelta, -MaxYawStep, MaxYawStep));
+		const float PitchStep = BarrelPitchRateDeg * DeltaSeconds;
+		BarrelPitchDeg += FMath::Clamp(BarrelAimPitchDeg - BarrelPitchDeg, -PitchStep, PitchStep);
+	}
+	else
+	{
+		// No aim order: the turret follows the hull (relative yaw 0), so the head turns with movement.
+		TurretYawWorldDeg = FMath::UnwindDegrees(GetActorRotation().Yaw);
+		BarrelPitchDeg = FMath::FInterpTo(BarrelPitchDeg, 0.0f, DeltaSeconds, 4.0f);
+	}
+	ApplyVehicleTurretTransform();
+}
+
+void ARTSSelectionMember::SetTurretAimToWorldLocation(const FVector& WorldLocation, bool bImmediate)
+{
+	if (!IsArmoredVehicle())
+	{
+		return;
+	}
+	const FVector Loc = GetActorLocation();
+	const FVector To = WorldLocation - Loc;
+	const float Dist = FVector2D(To.X, To.Y).Size();
+	if (Dist > 1.0f)
+	{
+		TurretAimYawWorldDeg = FMath::UnwindDegrees(FMath::RadiansToDegrees(FMath::Atan2(To.Y, To.X)));
+	}
+	const float PivotZ = Loc.Z + 154.0f + 22.0f;
+	const float RawPitch = FMath::RadiansToDegrees(FMath::Atan2(WorldLocation.Z - PivotZ, FMath::Max(Dist, 1.0f)));
+	BarrelAimPitchDeg = FMath::Clamp(RawPitch, MinBarrelPitchDeg, MaxBarrelPitchDeg);
+	bTurretHasAim = true;
+	if (bImmediate)
+	{
+		TurretYawWorldDeg = TurretAimYawWorldDeg;
+		BarrelPitchDeg = BarrelAimPitchDeg;
+		ApplyVehicleTurretTransform();
+	}
+}
+
+void ARTSSelectionMember::SetTurretAimYawWorld(float WorldYawDeg, bool bImmediate)
+{
+	if (!IsArmoredVehicle())
+	{
+		return;
+	}
+	TurretAimYawWorldDeg = FMath::UnwindDegrees(WorldYawDeg);
+	bTurretHasAim = true;
+	if (bImmediate)
+	{
+		TurretYawWorldDeg = TurretAimYawWorldDeg;
+		ApplyVehicleTurretTransform();
+	}
+}
+
+void ARTSSelectionMember::ClearTurretAim(bool bImmediate)
+{
+	bTurretHasAim = false;
+	if (bImmediate)
+	{
+		TurretYawWorldDeg = FMath::UnwindDegrees(GetActorRotation().Yaw);
+		BarrelPitchDeg = 0.0f;
+		ApplyVehicleTurretTransform();
+	}
 }
 
 void ARTSSelectionMember::SetCombatFogHidden(bool bHide)
@@ -130,7 +376,14 @@ void ARTSSelectionMember::SetCombatFogHidden(bool bHide)
 		return;
 	}
 	TArray<UStaticMeshComponent*> Meshes;
-	GetComponents<UStaticMeshComponent>(Meshes);
+	Meshes.Reserve(ActiveVisualParts.Num());
+	for (UStaticMeshComponent* Part : ActiveVisualParts)
+	{
+		if (Part)
+		{
+			Meshes.Add(Part);
+		}
+	}
 	UCapsuleComponent* Click = FindClickCapsule(*this);
 	if (bHide)
 	{
@@ -213,17 +466,13 @@ bool ARTSSelectionMember::IsCombatFogHidden() const
 
 int32 ARTSSelectionMember::GetVisualPartCount() const
 {
-	TArray<UStaticMeshComponent*> Meshes;
-	GetComponents<UStaticMeshComponent>(Meshes);
-	return Meshes.Num();
+	return ActiveVisualParts.Num();
 }
 
 int32 ARTSSelectionMember::GetVisibleVisualPartCount() const
 {
-	TArray<UStaticMeshComponent*> Meshes;
-	GetComponents<UStaticMeshComponent>(Meshes);
 	int32 Count = 0;
-	for (const UStaticMeshComponent* Mesh : Meshes)
+	for (const UStaticMeshComponent* Mesh : ActiveVisualParts)
 	{
 		if (Mesh && Mesh->IsVisible())
 		{
@@ -235,10 +484,8 @@ int32 ARTSSelectionMember::GetVisibleVisualPartCount() const
 
 int32 ARTSSelectionMember::GetShadowCastingPartCount() const
 {
-	TArray<UStaticMeshComponent*> Meshes;
-	GetComponents<UStaticMeshComponent>(Meshes);
 	int32 Count = 0;
-	for (const UStaticMeshComponent* Mesh : Meshes)
+	for (const UStaticMeshComponent* Mesh : ActiveVisualParts)
 	{
 		if (Mesh && Mesh->CastShadow)
 		{
@@ -272,7 +519,15 @@ void ARTSSelectionMember::NotifyCombatHit()
 void ARTSSelectionMember::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (!bCombatMember || !TeamMaterial)
+	if (!bCombatMember)
+	{
+		return;
+	}
+	if (CombatRole == ERTSCombatMemberRole::ArmoredVehicle)
+	{
+		TickVehicleTurret(DeltaSeconds);
+	}
+	if (!TeamMaterial)
 	{
 		return;
 	}

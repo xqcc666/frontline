@@ -7,6 +7,7 @@
 #include "../Movement/RTSFormationPlanner.h"
 #include "../Squads/RTSSquadMovementSubsystem.h"
 #include "../Core/RTSGameMode.h"
+#include "../Vehicles/RTSVehicleLab.h"
 #include "HAL/IConsoleManager.h"
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 #include "Kismet/KismetSystemLibrary.h"
@@ -22,6 +23,12 @@ static TAutoConsoleVariable<float> CVarRTSAIDecisionInterval(
 	TEXT("RTS.AIDecisionInterval"),
 	0.75f,
 	TEXT("G2 enemy AI decision interval in seconds (default 0.75; clamped 0.10..5.00; non-finite falls back to 0.75)."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarRTSP9Coord(
+	TEXT("RTS.P9Coord"),
+	1,
+	TEXT("P9 G2 infantry request -> G7 armored support coordination (Test_Combat only): 1 = enabled (default), 0 = disabled (original behavior)."),
 	ECVF_Default);
 
 namespace
@@ -239,8 +246,130 @@ namespace
 		}
 	}
 
+	// P9 pure coordination helpers (kept free of live state).
+	namespace RTSP9
+	{
+		constexpr float MinSwitchIntervalSeconds = 1.5f;
+
+		enum class EEligibility : uint8
+		{
+			Ok,
+			Disabled,
+			NoShooter,
+			ShooterRetreating,
+			NoTarget,
+			TargetDead,
+			SameFaction,
+			OutOfRange,
+			NoLineOfSight,
+			NotVisible
+		};
+
+		const TCHAR* EligibilityName(EEligibility E)
+		{
+			switch (E)
+			{
+			case EEligibility::Ok: return TEXT("ok");
+			case EEligibility::Disabled: return TEXT("coord_disabled");
+			case EEligibility::NoShooter: return TEXT("vehicle_lost");
+			case EEligibility::ShooterRetreating: return TEXT("vehicle_retreat");
+			case EEligibility::NoTarget: return TEXT("target_lost");
+			case EEligibility::TargetDead: return TEXT("target_dead");
+			case EEligibility::SameFaction: return TEXT("invalid_target");
+			case EEligibility::OutOfRange: return TEXT("out_of_range");
+			case EEligibility::NoLineOfSight: return TEXT("no_los");
+			case EEligibility::NotVisible: return TEXT("target_not_visible");
+			default: return TEXT("invalid_target");
+			}
+		}
+
+		FName ReasonFromEligibility(EEligibility E)
+		{
+			return FName(EligibilityName(E));
+		}
+
+		struct FSupportCheckInput
+		{
+			bool bEnabled = false;
+			bool bShooterAlive = false;
+			bool bShooterWithdrawing = false;
+			bool bTargetIndexValid = false;
+			bool bTargetAlive = false;
+			bool bOpposingFaction = false;
+			float Distance = 0.0f;
+			float Range = 0.0f;
+			bool bLineOfSight = false;
+			bool bFogVisible = false;
+			bool bG2LocalSight = false;
+		};
+
+		EEligibility EvaluateSupport(const FSupportCheckInput& In)
+		{
+			if (!In.bEnabled) { return EEligibility::Disabled; }
+			if (!In.bShooterAlive) { return EEligibility::NoShooter; }
+			if (In.bShooterWithdrawing) { return EEligibility::ShooterRetreating; }
+			if (!In.bTargetIndexValid) { return EEligibility::NoTarget; }
+			if (!In.bTargetAlive) { return EEligibility::TargetDead; }
+			if (!In.bOpposingFaction) { return EEligibility::SameFaction; }
+			if (!In.bFogVisible) { return EEligibility::NotVisible; }
+			if (!In.bG2LocalSight) { return EEligibility::NotVisible; }
+			if (!FMath::IsFinite(In.Distance) || In.Distance > In.Range) { return EEligibility::OutOfRange; }
+			if (!In.bLineOfSight) { return EEligibility::NoLineOfSight; }
+			return EEligibility::Ok;
+		}
+
+		/** Pure guard: only a shot whose target was actually selected by legal P9 counts as support fire. */
+		bool IsP9SelectedSupportShot(bool bAttackerVehicle, bool bEnemyG7, bool bP9TargetSelected, bool bAccepted,
+			FName AcceptedKey, FName TargetKey)
+		{
+			return bAttackerVehicle && bEnemyG7 && bP9TargetSelected && bAccepted
+				&& !AcceptedKey.IsNone() && AcceptedKey == TargetKey;
+		}
+
+		enum class EAcceptDecision : uint8
+		{
+			NoRequest,
+			Disabled,
+			Dedupe,
+			DebounceReject,
+			Accept
+		};
+
+		const TCHAR* AcceptDecisionName(EAcceptDecision D)
+		{
+			switch (D)
+			{
+			case EAcceptDecision::NoRequest: return TEXT("no_request");
+			case EAcceptDecision::Disabled: return TEXT("disabled");
+			case EAcceptDecision::Dedupe: return TEXT("dedupe");
+			case EAcceptDecision::DebounceReject: return TEXT("debounce_reject");
+			case EAcceptDecision::Accept: return TEXT("accept");
+			default: return TEXT("none");
+			}
+		}
+
+		EAcceptDecision DecideAccept(bool bEnabled, FName RequestedKey, FName AcceptedKey, bool bAcceptedActive,
+			float NowSeconds, float AcceptedSinceSeconds, float MinSwitchSeconds)
+		{
+			if (!bEnabled) { return EAcceptDecision::Disabled; }
+			if (RequestedKey.IsNone()) { return EAcceptDecision::NoRequest; }
+			if (bAcceptedActive && AcceptedKey == RequestedKey) { return EAcceptDecision::Dedupe; }
+			if (bAcceptedActive && AcceptedKey != RequestedKey && (NowSeconds - AcceptedSinceSeconds) < FMath::Max(0.0f, MinSwitchSeconds))
+			{
+				return EAcceptDecision::DebounceReject;
+			}
+			return EAcceptDecision::Accept;
+		}
+
+	}
+
 	// Internal enemy squad AI (Test_Combat only, G2 red squad). All state lives on the combat subsystem.
 	const FName EnemyAIGroupId(TEXT("P02_Combat_G2"));
+	// P8 reinforcement establishment groups (counted separately from the original G1/G3/G4 roster).
+	const FName CombatGroupG5Id(TEXT("P02_Combat_G5"));
+	const FName CombatGroupG6Id(TEXT("P02_Combat_G6"));
+	const FName CombatGroupG7Id(TEXT("P02_Combat_G7"));
+	constexpr float P8AimToleranceDeg = 1.0f;
 	constexpr float EnemyAIDecisionInterval = RTSAI::DefaultDecisionInterval;
 	constexpr float EnemyAIOrderCooldown = 1.2f;
 	constexpr float EnemyAITargetMemorySeconds = 6.0f;
@@ -290,9 +419,630 @@ namespace
 		default: return TEXT("Unknown");
 		}
 	}
+
+	// P9 autonomous tactics decision core. Pure, deterministic, shared by live dispatch and RTS.P9TacticsProbe.
+	// Group keys are identity/stable tie-break only; roles, scores, initiative and flank direction derive from situation.
+	namespace RTSP9Tactics
+	{
+		enum class ERole : uint8 { Standby = 0, Hold = 1, Support = 2, Flank = 3 };
+
+		constexpr float ArrivalRadiusCm = 350.0f;
+		constexpr float RetryBackoffSeconds = 3.0f;
+		constexpr float ProgressLogIntervalSeconds = 2.5f;
+		constexpr float ProgressLogDistanceCm = 600.0f;
+		constexpr float ExclusionRadiusCm = 900.0f;
+		constexpr float SwitchDwellSeconds = 1.5f;
+		constexpr float SwitchScoreMargin = 6.0f;
+		constexpr float DestinationToleranceCm = 600.0f;
+		constexpr float MemorySecondsDefault = 6.0f;
+		constexpr float FailureCooldownSeconds = 12.0f;
+		constexpr float FailureExclusionRadiusCm = 700.0f;
+		constexpr int32 MaxFailureRecords = 6;
+		constexpr int32 MaxConsecutiveFailures = 3;
+		constexpr float StandbyAfterFailuresSeconds = 6.0f;
+		constexpr float SideSwitchScoreMargin = 8.0f;
+		constexpr int32 PathCheckBudgetPerDecisionTick = 12;
+		constexpr int32 PathCheckBudgetPerSquad = 8;
+		constexpr int32 MaxMembersPathChecked = 4;
+
+		const TCHAR* RoleName(ERole Role)
+		{
+			switch (Role)
+			{
+			case ERole::Hold: return TEXT("hold");
+			case ERole::Support: return TEXT("support");
+			case ERole::Flank: return TEXT("flank");
+			default: return TEXT("standby");
+			}
+		}
+
+		struct FKnownContact
+		{
+			FName UnitKey = NAME_None;
+			FVector Location = FVector::ZeroVector;
+			float Age = 0.0f;
+			bool bVisible = false;
+		};
+
+		struct FSquadSituation
+		{
+			FName GroupKey = NAME_None;
+			FVector Centroid = FVector::ZeroVector;
+			int32 Alive = 0;
+			int32 InitialAlive = 0;
+			float Suppression = 0.0f;
+			float Morale = 100.0f;
+		};
+
+		struct FClaim
+		{
+			FName GroupKey = NAME_None;
+			ERole Role = ERole::Standby;
+			FVector Destination = FVector::ZeroVector;
+			FVector Centroid = FVector::ZeroVector;
+		};
+
+		struct FContext
+		{
+			FVector ObjectiveCenter = FVector::ZeroVector;
+			float ObjectiveRadius = 0.0f;
+			bool bHasObjective = false;
+			float MemorySeconds = MemorySecondsDefault;
+			TArray<FKnownContact> Contacts;
+		};
+
+		struct FCandidate
+		{
+			ERole Role = ERole::Standby;
+			float Score = 0.0f;
+			FVector Desired = FVector::ZeroVector;
+			int32 Side = 0;
+			FName Reason = NAME_None;
+		};
+
+		struct FDecision
+		{
+			FName GroupKey = NAME_None;
+			ERole Role = ERole::Standby;
+			float Score = 0.0f;
+			FVector Desired = FVector::ZeroVector;
+			int32 Side = 0;
+			FName Reason = NAME_None;
+		};
+
+		bool IsFreshContact(const FKnownContact& Contact, float MemorySeconds)
+		{
+			return FMath::IsFinite(Contact.Age) && Contact.Age <= FMath::Max(0.0f, MemorySeconds)
+				&& !Contact.Location.ContainsNaN();
+		}
+
+		void BuildKnownContacts(const TArray<FRTSFogVisibleUnit>& Visible, const TArray<FRTSFogMemoryEntry>& Memory,
+			float MemorySeconds, TArray<FKnownContact>& OutContacts)
+		{
+			OutContacts.Reset();
+			TSet<FName> SeenKeys;
+			for (const FRTSFogVisibleUnit& Unit : Visible)
+			{
+				if (Unit.Location.ContainsNaN())
+				{
+					continue;
+				}
+				FKnownContact Contact;
+				Contact.UnitKey = Unit.UnitKey;
+				Contact.Location = Unit.Location;
+				Contact.Age = 0.0f;
+				Contact.bVisible = true;
+				OutContacts.Add(Contact);
+				if (!Unit.UnitKey.IsNone())
+				{
+					SeenKeys.Add(Unit.UnitKey);
+				}
+			}
+			const float MaxAge = FMath::Max(0.0f, MemorySeconds);
+			for (const FRTSFogMemoryEntry& Entry : Memory)
+			{
+				if (!Entry.UnitKey.IsNone() && SeenKeys.Contains(Entry.UnitKey))
+				{
+					continue;
+				}
+				if (!FMath::IsFinite(Entry.LastSeenAge) || Entry.LastSeenAge > MaxAge || Entry.LastSeenLocation.ContainsNaN())
+				{
+					continue;
+				}
+				FKnownContact Contact;
+				Contact.UnitKey = Entry.UnitKey;
+				Contact.Location = Entry.LastSeenLocation;
+				Contact.Age = Entry.LastSeenAge;
+				Contact.bVisible = Entry.bCurrentlyVisible;
+				OutContacts.Add(Contact);
+			}
+		}
+
+		struct FFreshSummary
+		{
+			int32 Count = 0;
+			float FreshnessAvg = 0.0f;
+			FVector PrimaryLocation = FVector::ZeroVector;
+			float NearestSquadDist = 0.0f;
+			float LateralSum = 0.0f;
+		};
+
+		FFreshSummary SummarizeContacts(const FSquadSituation& Squad, const FContext& Context, const FVector& AxisDir)
+		{
+			FFreshSummary Summary;
+			float TotalFreshness = 0.0f;
+			float Nearest = TNumericLimits<float>::Max();
+			float BestPick = -TNumericLimits<float>::Max();
+			for (const FKnownContact& Contact : Context.Contacts)
+			{
+				if (!IsFreshContact(Contact, Context.MemorySeconds))
+				{
+					continue;
+				}
+				++Summary.Count;
+				const float Freshness = Contact.bVisible ? 1.0f
+					: FMath::Clamp(1.0f - Contact.Age / FMath::Max(0.01f, Context.MemorySeconds), 0.0f, 1.0f);
+				TotalFreshness += Freshness;
+				const float SquadDist = static_cast<float>(FVector::Dist2D(Squad.Centroid, Contact.Location));
+				Nearest = FMath::Min(Nearest, SquadDist);
+				const float ObjDist = Context.bHasObjective ? static_cast<float>(FVector::Dist2D(Context.ObjectiveCenter, Contact.Location)) : 0.0f;
+				const float Lateral = AxisDir.X * (Contact.Location.Y - Squad.Centroid.Y) - AxisDir.Y * (Contact.Location.X - Squad.Centroid.X);
+				Summary.LateralSum += Lateral * (0.5f + 0.5f * Freshness);
+				const float PickScore = Freshness * 100.0f - ObjDist * 0.001f - SquadDist * 0.0005f;
+				if (PickScore > BestPick)
+				{
+					BestPick = PickScore;
+					Summary.PrimaryLocation = Contact.Location;
+				}
+			}
+			if (Summary.Count > 0)
+			{
+				Summary.FreshnessAvg = TotalFreshness / static_cast<float>(Summary.Count);
+				Summary.NearestSquadDist = Nearest;
+			}
+			return Summary;
+		}
+
+		float ClaimPenalty(const FCandidate& Candidate, const FSquadSituation& Squad, const TArray<FClaim>& Claims)
+		{
+			float Penalty = 0.0f;
+			for (const FClaim& Claim : Claims)
+			{
+				if (Claim.GroupKey == Squad.GroupKey)
+				{
+					continue;
+				}
+				const float DestDist = static_cast<float>(FVector::Dist2D(Candidate.Desired, Claim.Destination));
+				if (DestDist < ExclusionRadiusCm)
+				{
+					Penalty += (1.0f - DestDist / ExclusionRadiusCm) * 35.0f;
+				}
+				if (Candidate.Role == Claim.Role && DestDist < ExclusionRadiusCm * 2.0f)
+				{
+					Penalty += 12.0f * (1.0f - FMath::Min(1.0f, DestDist / (ExclusionRadiusCm * 2.0f)));
+				}
+				const float CentroidDist = static_cast<float>(FVector::Dist2D(Candidate.Desired, Claim.Centroid));
+				if (CentroidDist < ExclusionRadiusCm)
+				{
+					Penalty += (1.0f - CentroidDist / ExclusionRadiusCm) * 15.0f;
+				}
+			}
+			return FMath::Min(Penalty, 60.0f);
+		}
+
+		void EvaluateCandidates(const FSquadSituation& Squad, const FContext& Context, const TArray<FClaim>& Claims,
+			TArray<FCandidate>& OutCandidates)
+		{
+			OutCandidates.Reset();
+			const float Strength = FMath::Clamp(Squad.InitialAlive > 0 ? static_cast<float>(Squad.Alive) / static_cast<float>(Squad.InitialAlive) : 1.0f, 0.0f, 1.0f);
+			const float MoraleN = FMath::Clamp(Squad.Morale / 100.0f, 0.0f, 1.0f);
+			const float SupN = FMath::Clamp(Squad.Suppression / 100.0f, 0.0f, 1.0f);
+			const bool bObjective = Context.bHasObjective && FMath::IsFinite(Context.ObjectiveRadius) && Context.ObjectiveRadius > 0.0f
+				&& !Context.ObjectiveCenter.ContainsNaN();
+			const float DistObj = bObjective ? static_cast<float>(FVector::Dist2D(Squad.Centroid, Context.ObjectiveCenter)) : 0.0f;
+			const float Closeness = bObjective ? FMath::Clamp(1.0f - DistObj / 6500.0f, 0.0f, 1.0f) : 0.0f;
+			FVector AxisToObjective = FVector(1.0, 0.0, 0.0);
+			if (bObjective)
+			{
+				AxisToObjective = Context.ObjectiveCenter - Squad.Centroid;
+				AxisToObjective.Z = 0.0;
+				AxisToObjective = AxisToObjective.GetSafeNormal();
+				if (AxisToObjective.IsNearlyZero())
+				{
+					AxisToObjective = FVector(1.0, 0.0, 0.0);
+				}
+			}
+			const FFreshSummary Fresh = SummarizeContacts(Squad, Context, AxisToObjective);
+			auto ApplyClaims = [&](FCandidate& Candidate)
+			{
+				Candidate.Score -= ClaimPenalty(Candidate, Squad, Claims);
+				OutCandidates.Add(Candidate);
+			};
+
+			// Hold: public objective edge on the squad's side; defensive value rises with damage/pressure.
+			{
+				FCandidate Candidate;
+				Candidate.Role = ERole::Hold;
+				if (bObjective)
+				{
+					FVector Dir = Squad.Centroid - Context.ObjectiveCenter;
+					Dir.Z = 0.0;
+					Dir = Dir.GetSafeNormal();
+					if (Dir.IsNearlyZero()) { Dir = FVector(1.0, 0.0, 0.0); }
+					Candidate.Desired = Context.ObjectiveCenter + Dir * (Context.ObjectiveRadius * 0.45f);
+					Candidate.Desired.Z = 0.0;
+					Candidate.Score = 40.0f + 20.0f * Closeness + 25.0f * (1.0f - Strength) + 20.0f * (1.0f - MoraleN) + 20.0f * SupN;
+					Candidate.Reason = FName(TEXT("hold_objective"));
+				}
+				else
+				{
+					Candidate.Desired = Squad.Centroid;
+					Candidate.Score = 0.0f;
+					Candidate.Reason = FName(TEXT("no_objective"));
+				}
+				ApplyClaims(Candidate);
+			}
+
+			// Support: stand off a fresh known contact on the squad's side within pulse-combat reach.
+			{
+				FCandidate Candidate;
+				Candidate.Role = ERole::Support;
+				if (Fresh.Count > 0)
+				{
+					FVector Away = Squad.Centroid - Fresh.PrimaryLocation;
+					Away.Z = 0.0;
+					Away = Away.GetSafeNormal();
+					if (Away.IsNearlyZero()) { Away = FVector(1.0, 0.0, 0.0); }
+					Candidate.Desired = Fresh.PrimaryLocation + Away * 850.0f;
+					Candidate.Desired.Z = 0.0;
+					const float Proximity = FMath::Clamp(1.0f - Fresh.NearestSquadDist / 6000.0f, 0.0f, 1.0f);
+					Candidate.Score = 20.0f + 20.0f * Proximity + 15.0f * Strength + 10.0f * (1.0f - SupN) + 5.0f * MoraleN + 10.0f * Fresh.FreshnessAvg;
+					Candidate.Reason = FName(TEXT("support_contact"));
+				}
+				else
+				{
+					Candidate.Desired = Squad.Centroid;
+					Candidate.Score = 20.0f + 15.0f * Strength + 10.0f * (1.0f - SupN) + 5.0f * MoraleN - 20.0f;
+					Candidate.Reason = FName(TEXT("support_no_contact"));
+				}
+				ApplyClaims(Candidate);
+			}
+
+			// Flank: two landing points relative to target + engagement axis, side chosen away from fresh contacts.
+			FVector FlankTarget = FVector::ZeroVector;
+			bool bHasFlankTarget = false;
+			FVector Axis = AxisToObjective;
+			if (bObjective)
+			{
+				FlankTarget = Context.ObjectiveCenter;
+				bHasFlankTarget = true;
+			}
+			else if (Fresh.Count > 0)
+			{
+				FlankTarget = Fresh.PrimaryLocation;
+				bHasFlankTarget = true;
+				Axis = FlankTarget - Squad.Centroid;
+				Axis.Z = 0.0;
+				Axis = Axis.GetSafeNormal();
+				if (Axis.IsNearlyZero()) { Axis = FVector(1.0, 0.0, 0.0); }
+			}
+			const FVector Perp(-Axis.Y, Axis.X, 0.0);
+			const float FlankDist = bObjective ? FMath::Max(300.0f, Context.ObjectiveRadius + 420.0f) : 700.0f;
+			int32 OppositeSide = 0;
+			if (Fresh.Count > 0)
+			{
+				if (Fresh.LateralSum > 150.0f) { OppositeSide = -1; }
+				else if (Fresh.LateralSum < -150.0f) { OppositeSide = 1; }
+			}
+			for (int32 Side = 1; Side >= -1; Side -= 2)
+			{
+				FCandidate Candidate;
+				Candidate.Role = ERole::Flank;
+				Candidate.Side = Side;
+				if (bHasFlankTarget)
+				{
+					Candidate.Desired = FlankTarget + Perp * (static_cast<float>(Side) * FlankDist);
+					Candidate.Desired.Z = 0.0;
+					Candidate.Score = 30.0f + 20.0f * Strength + 10.0f * MoraleN - 15.0f * SupN
+						+ (Fresh.Count > 0 ? (15.0f + 10.0f * Fresh.FreshnessAvg) : -25.0f);
+					if (Fresh.Count > 0 && OppositeSide != 0 && Side == OppositeSide) { Candidate.Score += 8.0f; }
+					if (!bObjective) { Candidate.Score -= 5.0f; }
+					Candidate.Reason = FName(TEXT("flank_side"));
+				}
+				else
+				{
+					Candidate.Desired = Squad.Centroid;
+					Candidate.Score = 0.0f;
+					Candidate.Reason = FName(TEXT("no_target"));
+				}
+				ApplyClaims(Candidate);
+			}
+
+			// Standby: stay put when broken/suppressed or blind and not needed.
+			{
+				FCandidate Candidate;
+				Candidate.Role = ERole::Standby;
+				Candidate.Desired = Squad.Centroid;
+				Candidate.Desired.Z = 0.0;
+				Candidate.Score = 15.0f + 30.0f * (1.0f - Strength) + 25.0f * SupN + 25.0f * (1.0f - MoraleN) + (Fresh.Count == 0 ? 6.0f : 0.0f);
+				Candidate.Reason = FName(TEXT("standby"));
+				ApplyClaims(Candidate);
+			}
+		}
+
+		FCandidate PickBestCandidate(const TArray<FCandidate>& Candidates)
+		{
+			FCandidate Best;
+			bool bHasBest = false;
+			for (const FCandidate& Candidate : Candidates)
+			{
+				if (!bHasBest || Candidate.Score > Best.Score + 0.001f)
+				{
+					Best = Candidate;
+					bHasBest = true;
+				}
+			}
+			return Best;
+		}
+
+		const FCandidate* FindMatchingCandidate(const TArray<FCandidate>& Candidates, ERole Role, const FVector& Desired)
+		{
+			const FCandidate* Best = nullptr;
+			float BestDist = TNumericLimits<float>::Max();
+			for (const FCandidate& Candidate : Candidates)
+			{
+				if (Candidate.Role != Role)
+				{
+					continue;
+				}
+				const float Dist = static_cast<float>(FVector::Dist2D(Candidate.Desired, Desired));
+				if (Dist < BestDist)
+				{
+					BestDist = Dist;
+					Best = &Candidate;
+				}
+			}
+			return Best;
+		}
+
+		// Greedy situational assignment: initiative order follows top situational score, group key only breaks exact ties.
+		void PlanAssignments(const TArray<FSquadSituation>& Squads, const FContext& Context, const TArray<FClaim>& SeedClaims,
+			TArray<FDecision>& OutDecisions, TArray<TArray<FCandidate>>* OutCandidateLists = nullptr)
+		{
+			OutDecisions.Reset();
+			if (OutCandidateLists) { OutCandidateLists->Reset(); }
+			if (Squads.Num() == 0)
+			{
+				return;
+			}
+			const TArray<FClaim> EmptyClaims;
+			TArray<float> RawBest;
+			RawBest.SetNumZeroed(Squads.Num());
+			TArray<int32> Order;
+			Order.Reserve(Squads.Num());
+			TArray<FCandidate> Scratch;
+			for (int32 Index = 0; Index < Squads.Num(); ++Index)
+			{
+				EvaluateCandidates(Squads[Index], Context, EmptyClaims, Scratch);
+				RawBest[Index] = PickBestCandidate(Scratch).Score;
+				Order.Add(Index);
+			}
+			Order.Sort([&](int32 A, int32 B)
+			{
+				if (!FMath::IsNearlyEqual(RawBest[A], RawBest[B], 0.001f))
+				{
+					return RawBest[A] > RawBest[B];
+				}
+				return Squads[A].GroupKey.ToString() < Squads[B].GroupKey.ToString();
+			});
+			TArray<FClaim> Claims = SeedClaims;
+			OutDecisions.SetNum(Squads.Num());
+			if (OutCandidateLists) { OutCandidateLists->SetNum(Squads.Num()); }
+			for (const int32 Index : Order)
+			{
+				EvaluateCandidates(Squads[Index], Context, Claims, Scratch);
+				const FCandidate Best = PickBestCandidate(Scratch);
+				FDecision Decision;
+				Decision.GroupKey = Squads[Index].GroupKey;
+				Decision.Role = Best.Role;
+				Decision.Score = Best.Score;
+				Decision.Desired = Best.Desired;
+				Decision.Side = Best.Side;
+				Decision.Reason = Best.Reason;
+				OutDecisions[Index] = Decision;
+				if (OutCandidateLists) { (*OutCandidateLists)[Index] = Scratch; }
+				FClaim Claim;
+				Claim.GroupKey = Squads[Index].GroupKey;
+				Claim.Role = Best.Role;
+				Claim.Destination = Best.Desired;
+				Claim.Centroid = Squads[Index].Centroid;
+				Claims.Add(Claim);
+			}
+		}
+
+		enum class ESwitchResult : uint8 { Initial, KeepSame, KeepDebounce, Switch };
+
+		const TCHAR* SwitchResultName(ESwitchResult Result)
+		{
+			switch (Result)
+			{
+			case ESwitchResult::Initial: return TEXT("initial");
+			case ESwitchResult::KeepSame: return TEXT("keep_same");
+			case ESwitchResult::KeepDebounce: return TEXT("keep_debounce");
+			case ESwitchResult::Switch: return TEXT("switch");
+			default: return TEXT("none");
+			}
+		}
+
+		struct FDebounceMemory
+		{
+			bool bHasDecision = false;
+			ERole Role = ERole::Standby;
+			FVector Desired = FVector::ZeroVector;
+			float CurrentScore = 0.0f;
+			float LastChangeTime = -10000.0f;
+			bool bCurrentRouteInvalid = false;
+		};
+
+		struct FDebounceParams
+		{
+			float MinDwellSeconds = SwitchDwellSeconds;
+			float SwitchMargin = SwitchScoreMargin;
+			float DestinationTolerance = DestinationToleranceCm;
+			float SideSwitchMargin = SideSwitchScoreMargin;
+		};
+
+		ESwitchResult ApplyDecisionDebounce(FDebounceMemory& Memory, const FCandidate& Recommended, float CurrentRoleScoreNow,
+			float Now, const FDebounceParams& Params, ERole& OutRole, FVector& OutDesired, float& OutScore)
+		{
+			if (!Memory.bHasDecision)
+			{
+				Memory.bHasDecision = true;
+				Memory.Role = Recommended.Role;
+				Memory.Desired = Recommended.Desired;
+				Memory.CurrentScore = Recommended.Score;
+				Memory.LastChangeTime = Now;
+				OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = Memory.CurrentScore;
+				return ESwitchResult::Initial;
+			}
+			const bool bSameRole = Memory.Role == Recommended.Role;
+			const bool bSamePlace = bSameRole && FVector::Dist2D(Memory.Desired, Recommended.Desired) <= FMath::Max(0.0f, Params.DestinationTolerance);
+			if (bSameRole && bSamePlace)
+			{
+				Memory.CurrentScore = Recommended.Score;
+				OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = Memory.CurrentScore;
+				return ESwitchResult::KeepSame;
+			}
+			if ((Now - Memory.LastChangeTime) < FMath::Max(0.0f, Params.MinDwellSeconds))
+			{
+				OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = CurrentRoleScoreNow;
+				return ESwitchResult::KeepDebounce;
+			}
+			const bool bRoleChanged = Recommended.Role != Memory.Role;
+			if (bRoleChanged && Recommended.Score < CurrentRoleScoreNow + FMath::Max(0.0f, Params.SwitchMargin))
+			{
+				OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = CurrentRoleScoreNow;
+				return ESwitchResult::KeepDebounce;
+			}
+			if (!bRoleChanged)
+			{
+				// Same role, different destination (e.g. flank side flip / shifted point): require a significant gain
+				// or a failed current route; otherwise a marginal score wobble must not bounce the squad back and forth.
+				const bool bSignificantGain = Recommended.Score >= CurrentRoleScoreNow + FMath::Max(0.0f, Params.SideSwitchMargin);
+				if (!Memory.bCurrentRouteInvalid && !bSignificantGain)
+				{
+					OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = CurrentRoleScoreNow;
+					return ESwitchResult::KeepDebounce;
+				}
+			}
+			Memory.Role = Recommended.Role;
+			Memory.Desired = Recommended.Desired;
+			Memory.CurrentScore = Recommended.Score;
+			Memory.LastChangeTime = Now;
+			Memory.bCurrentRouteInvalid = false;
+			OutRole = Memory.Role; OutDesired = Memory.Desired; OutScore = Memory.CurrentScore;
+			return ESwitchResult::Switch;
+		}
+
+		FString CandidateScoresText(const TArray<FCandidate>& Candidates)
+		{
+			FString Text;
+			for (const FCandidate& Candidate : Candidates)
+			{
+				if (!Text.IsEmpty()) { Text += TEXT(","); }
+				FString Label(RoleName(Candidate.Role));
+				if (Candidate.Role == ERole::Flank) { Label += Candidate.Side > 0 ? TEXT("L") : TEXT("R"); }
+				Text += FString::Printf(TEXT("%s=%.1f"), *Label, Candidate.Score);
+			}
+			return Text;
+		}
+
+		bool IsPositionArrived(const FVector& Centroid, const FVector& Destination, float RadiusCm)
+		{
+			return FVector::Dist2D(Centroid, Destination) <= FMath::Max(0.0f, RadiusCm);
+		}
+
+		// Real arrival only: order result plus actual member centroid at the mission destination (never an intermediate waypoint).
+		bool IsMissionArrival(bool bOrderResultArrived, const FVector& Centroid, const FVector& Destination, float RadiusCm, bool bIntermediateWaypoint)
+		{
+			return bOrderResultArrived && !bIntermediateWaypoint && IsPositionArrived(Centroid, Destination, RadiusCm);
+		}
+
+		int32 PruneFailureRecords(TArray<FP9SquadFailureRecord>& Records, float Now)
+		{
+			Records.RemoveAll([Now](const FP9SquadFailureRecord& Record)
+			{
+				return !FMath::IsFinite(Record.ExpiryTime) || Record.ExpiryTime <= Now || Record.Location.ContainsNaN();
+			});
+			return Records.Num();
+		}
+
+		void AddFailureRecord(TArray<FP9SquadFailureRecord>& Records, const FVector& Location, float Now)
+		{
+			if (Location.ContainsNaN())
+			{
+				return;
+			}
+			for (FP9SquadFailureRecord& Record : Records)
+			{
+				if (FVector::Dist2D(Record.Location, Location) <= FailureExclusionRadiusCm)
+				{
+					Record.Location = Location;
+					Record.ExpiryTime = Now + FailureCooldownSeconds;
+					return;
+				}
+			}
+			FP9SquadFailureRecord Record;
+			Record.Location = Location;
+			Record.ExpiryTime = Now + FailureCooldownSeconds;
+			Records.Add(Record);
+			while (Records.Num() > MaxFailureRecords)
+			{
+				Records.RemoveAt(0);
+			}
+		}
+
+		bool IsFailureExcluded(const TArray<FP9SquadFailureRecord>& Records, const FVector& Location, float Radius = FailureExclusionRadiusCm)
+		{
+			for (const FP9SquadFailureRecord& Record : Records)
+			{
+				if (FVector::Dist2D(Record.Location, Location) < Radius)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		struct FFailureDecision
+		{
+			bool bReleaseClaim = false;
+			bool bStandby = false;
+			bool bRouteInvalid = false;
+			float BackoffSeconds = RetryBackoffSeconds;
+		};
+
+		FFailureDecision PlanFailureResponse(int32 ConsecutiveFailures)
+		{
+			FFailureDecision Decision;
+			Decision.bReleaseClaim = true;
+			Decision.bRouteInvalid = true;
+			if (ConsecutiveFailures >= MaxConsecutiveFailures)
+			{
+				Decision.bStandby = true;
+				Decision.BackoffSeconds = StandbyAfterFailuresSeconds;
+			}
+			else
+			{
+				Decision.BackoffSeconds = RetryBackoffSeconds;
+			}
+			return Decision;
+		}
+	}
 }
 
 #include "RTSGarrison.inl"
+#include "RTSSupply.inl"
 
 bool URTSCombatSimulation::DoesSupportWorldType(EWorldType::Type WorldType) const
 {
@@ -337,6 +1087,8 @@ void URTSCombatSimulation::Deinitialize()
 	GEnemyCaptureAIStates.Remove(this);
 	ResetFogState();
 	ResetGarrisonState();
+	ResetSupplyState();
+	ResetP9State();
 	Super::Deinitialize();
 }
 
@@ -382,6 +1134,8 @@ void URTSCombatSimulation::ResetCombatForNextRound()
 	GEnemyCaptureAIStates.Remove(this);
 	ResetFogState();
 	ResetGarrisonState();
+	ResetSupplyState();
+	ResetP9State();
 }
 
 void URTSCombatSimulation::ResetCaptureStateForScenario()
@@ -450,6 +1204,7 @@ void URTSCombatSimulation::StartCombat(float EntryBufferSeconds)
 		Squad.bAutoRetreatArmed = true;
 		Squad.bRetreating = false;
 		Squad.bManualRetreat = false;
+		Squad.bRetreatDoorPending = false;
 		Squad.RetreatPhase = ERTSCombatRetreatPhase::None;
 		Squad.RetreatCooldown = 0.0f;
 		Squad.SafeSeconds = 0.0f;
@@ -480,6 +1235,8 @@ void URTSCombatSimulation::StartCombat(float EntryBufferSeconds)
 	InitializeCoverSegments();
 	InitializeFogForScenario();
 	InitializeGarrisonForScenario();
+	InitializeSupplyForScenario();
+	ResetP9State();
 	if (bCampaignEnabled)
 	{
 		// Briefing is frozen until ConfirmBriefing(); the original entry buffer starts only after confirmation.
@@ -571,6 +1328,79 @@ int32 URTSCombatSimulation::CountAliveInSquad(FName GroupKey) const
 		}
 	}
 	return Count;
+}
+
+bool URTSCombatSimulation::IsArmoredVehicleUnit(const FUnit& Unit) const
+{
+	const ARTSSelectionMember* Actor = Unit.Actor.Get();
+	return Actor && Actor->IsArmoredVehicle();
+}
+
+bool URTSCombatSimulation::IsAntiArmorUnit(const FUnit& Unit) const
+{
+	const ARTSSelectionMember* Actor = Unit.Actor.Get();
+	return Actor && Actor->IsAntiArmorInfantry();
+}
+
+int32 URTSCombatSimulation::CountAliveInfantry(ERTSCombatFaction Faction) const
+{
+	int32 Count = 0;
+	for (const FUnit& Unit : Units)
+	{
+		if (!Unit.bAlive || Unit.Faction != Faction || IsArmoredVehicleUnit(Unit))
+		{
+			continue;
+		}
+		++Count;
+	}
+	return Count;
+}
+
+int32 URTSCombatSimulation::CountAliveInfantryInGroup(FName GroupKey) const
+{
+	int32 Count = 0;
+	for (const FUnit& Unit : Units)
+	{
+		if (!Unit.bAlive || Unit.GroupKey != GroupKey || IsArmoredVehicleUnit(Unit))
+		{
+			continue;
+		}
+		++Count;
+	}
+	return Count;
+}
+
+void URTSCombatSimulation::UpdateVehicleTurrets()
+{
+	for (int32 Index = 0; Index < Units.Num(); ++Index)
+	{
+		const FUnit& Unit = Units[Index];
+		if (!Unit.bAlive)
+		{
+			continue;
+		}
+		ARTSSelectionMember* Actor = Unit.Actor.Get();
+		if (!Actor || !Actor->IsArmoredVehicle())
+		{
+			continue;
+		}
+		bool bAimSet = false;
+		if (!IsSquadRetreating(Unit.GroupKey) && Units.IsValidIndex(Unit.TargetIndex))
+		{
+			const FUnit& Target = Units[Unit.TargetIndex];
+			const ARTSSelectionMember* TargetActor = Target.Actor.Get();
+			if (Target.bAlive && Target.Faction != Unit.Faction && TargetActor && !TargetActor->IsActorBeingDestroyed()
+				&& (!FogState.IsActive() || ComputeUnitVisibleTo(Unit.Faction, Unit.TargetIndex)))
+			{
+				Actor->SetTurretAimToWorldLocation(GetUnitAnchor(Unit.TargetIndex), false);
+				bAimSet = true;
+			}
+		}
+		if (!bAimSet && Actor->IsTurretAiming())
+		{
+			Actor->ClearTurretAim(false);
+		}
+	}
 }
 
 bool URTSCombatSimulation::IsSquadRetreating(FName GroupKey) const
@@ -887,6 +1717,28 @@ bool URTSCombatSimulation::BeginRetreatAttempt(FSquadState& Squad, bool bManual)
 		Fail(TEXT("Movement subsystem unavailable"));
 		return false;
 	}
+	// P6 closed-door fix: R (manual/auto) inside the outpost requests the existing door and defers the original
+	// rally pathfinding until the door is fully open; waiting is not a failure and not a started retreat.
+	CancelCoverDoorWait(Squad.GroupKey, TEXT("retreat"));
+	if (IsCampaignOutpostDoorActive() && HasAliveMemberInsideCampaignOutpost(Squad.GroupKey))
+	{
+		RequestCampaignOutpostDoor(RTSGarrison::MakeDoorRequester(TEXT("Retreat"), Squad.GroupKey));
+		if (!IsCampaignOutpostDoorFullyOpen())
+		{
+			Squad.bRetreatDoorPending = true;
+			Squad.bManualRetreat = bManual;
+			Squad.bRetreating = false;
+			Squad.RetreatPhase = ERTSCombatRetreatPhase::None;
+			Squad.RetreatCooldown = 0.0f;
+			Squad.SafeSeconds = 0.0f;
+			if (Squad.Faction == ERTSCombatFaction::Friendly)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Retreat phase=wait group=%s manual=%d door=%s alpha=%.2f t=%.2f"),
+					*Squad.GroupKey.ToString(), bManual ? 1 : 0, RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds);
+			}
+			return true;
+		}
+	}
 	FVector Rally = FVector::ZeroVector;
 	const bool bRallyFound = Squad.Faction == ERTSCombatFaction::Enemy
 		? ComputeEnemyRallyPoint(Squad, Rally) : ComputeRallyPoint(Squad, Rally);
@@ -939,6 +1791,12 @@ bool URTSCombatSimulation::ManualRetreat(FName GroupKey)
 	if (!Squad || Squad->Faction != ERTSCombatFaction::Friendly || CountAliveInSquad(GroupKey) <= 0)
 	{
 		return false;
+	}
+	if (Squad->bRetreatDoorPending)
+	{
+		Squad->bManualRetreat = true;
+		RequestCampaignOutpostDoor(RTSGarrison::MakeDoorRequester(TEXT("Retreat"), GroupKey));
+		return true;
 	}
 	if (Squad->bRetreating && Squad->RetreatPhase != ERTSCombatRetreatPhase::RetryCooldown)
 	{
@@ -1028,6 +1886,7 @@ void URTSCombatSimulation::UpdateSquadStates(float Dt)
 		ApplySquadMovementScale(Squad);
 		if (CountAliveInSquad(Squad.GroupKey) <= 0)
 		{
+			CancelRetreatDoorWait(Squad, TEXT("no_members"));
 			if (Squad.bRetreating || Squad.RetreatPhase != ERTSCombatRetreatPhase::None)
 			{
 				Squad.bRetreating = false;
@@ -1035,6 +1894,58 @@ void URTSCombatSimulation::UpdateSquadStates(float Dt)
 				Squad.RetreatCooldown = 0.0f;
 			}
 			continue;
+		}
+		if (Squad.bRetreatDoorPending)
+		{
+			// Waiting is advanced only on non-frozen gameplay ticks (Tick returns earlier for pause/briefing/terminal).
+			if (Squad.bRetreating)
+			{
+				CancelRetreatDoorWait(Squad, TEXT("retreat_started"));
+			}
+			else if (!IsCampaignOutpostDoorActive())
+			{
+				Squad.bRetreatDoorPending = false;
+				const bool bManual = Squad.bManualRetreat;
+				const bool bAttemptAccepted = BeginRetreatAttempt(Squad, bManual);
+				if (Squad.Faction == ERTSCombatFaction::Friendly)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Retreat phase=proceed reason=no_door group=%s manual=%d accepted=%d started=%d attempts=%d failures=%d t=%.2f"),
+						*Squad.GroupKey.ToString(), bManual ? 1 : 0, bAttemptAccepted ? 1 : 0, Squad.bRetreating ? 1 : 0,
+						Squad.RetreatAttempts, Squad.RetreatFailures, ElapsedSeconds);
+				}
+				continue;
+			}
+			else if (!HasAliveMemberInsideCampaignOutpost(Squad.GroupKey))
+			{
+				Squad.bRetreatDoorPending = false;
+				const bool bManual = Squad.bManualRetreat;
+				const bool bAttemptAccepted = BeginRetreatAttempt(Squad, bManual);
+				if (Squad.Faction == ERTSCombatFaction::Friendly)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Retreat phase=proceed reason=no_member_inside group=%s manual=%d accepted=%d started=%d attempts=%d failures=%d t=%.2f"),
+						*Squad.GroupKey.ToString(), bManual ? 1 : 0, bAttemptAccepted ? 1 : 0, Squad.bRetreating ? 1 : 0,
+						Squad.RetreatAttempts, Squad.RetreatFailures, ElapsedSeconds);
+				}
+				continue;
+			}
+			else
+			{
+				RequestCampaignOutpostDoor(RTSGarrison::MakeDoorRequester(TEXT("Retreat"), Squad.GroupKey));
+				if (!IsCampaignOutpostDoorFullyOpen())
+				{
+					continue;
+				}
+				Squad.bRetreatDoorPending = false;
+				const bool bManual = Squad.bManualRetreat;
+				const bool bAttemptAccepted = BeginRetreatAttempt(Squad, bManual);
+				if (Squad.Faction == ERTSCombatFaction::Friendly)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Retreat phase=proceed reason=door_open group=%s manual=%d accepted=%d started=%d attempts=%d failures=%d door=%s alpha=%.2f t=%.2f"),
+						*Squad.GroupKey.ToString(), bManual ? 1 : 0, bAttemptAccepted ? 1 : 0, Squad.bRetreating ? 1 : 0,
+						Squad.RetreatAttempts, Squad.RetreatFailures, RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds);
+				}
+				continue;
+			}
 		}
 		if (Squad.bRetreating)
 		{
@@ -1127,6 +2038,7 @@ void URTSCombatSimulation::ClearTerminalRetreatState()
 	for (TPair<FName, FSquadState>& Pair : Squads)
 	{
 		FSquadState& Squad = Pair.Value;
+		CancelRetreatDoorWait(Squad, TEXT("terminal"));
 		Squad.bRetreating = false;
 		Squad.bManualRetreat = false;
 		Squad.RetreatPhase = ERTSCombatRetreatPhase::None;
@@ -1307,6 +2219,7 @@ bool URTSCombatSimulation::IsSquadEngaged(FName GroupKey) const
 
 void URTSCombatSimulation::RefreshOcclusionAndTargets(bool bAllowAcquire)
 {
+	UpdateP9Acceptance(bAllowAcquire);
 	OccludedEnemyPairs = 0;
 	ActiveEngagements = 0;
 	TMap<FName, FName> ForcedAttackTargets;
@@ -1343,6 +2256,9 @@ void URTSCombatSimulation::RefreshOcclusionAndTargets(bool bAllowAcquire)
 		}
 
 		const bool bWithdrawing = IsSquadRetreating(Unit.GroupKey);
+		const bool bAntiArmor = IsAntiArmorUnit(Unit);
+		const bool bUnitVehicle = IsArmoredVehicleUnit(Unit);
+		const bool bNeedsVisibility = FogState.IsActive() && (Unit.Faction == ERTSCombatFaction::Enemy || bAntiArmor || bUnitVehicle);
 		const FName ForcedKey = ForcedAttackTargets.FindRef(Unit.GroupKey);
 		const int32 ForcedIndex = ForcedKey.IsNone() ? INDEX_NONE : FindUnitIndexByKey(ForcedKey);
 		const bool bHasForcedEnemy = !ForcedKey.IsNone() && Units.IsValidIndex(ForcedIndex)
@@ -1398,7 +2314,7 @@ void URTSCombatSimulation::RefreshOcclusionAndTargets(bool bAllowAcquire)
 			}
 			else if (!bWithdrawing && Units.IsValidIndex(Unit.TargetIndex) && Units[Unit.TargetIndex].bAlive
 				&& Units[Unit.TargetIndex].Faction != Unit.Faction
-				&& (!FogState.IsActive() || Unit.Faction != ERTSCombatFaction::Enemy || ComputeUnitVisibleTo(ERTSCombatFaction::Enemy, Unit.TargetIndex))
+				&& (!bNeedsVisibility || ComputeUnitVisibleTo(Unit.Faction, Unit.TargetIndex))
 				&& FVector::Dist(Unit.LastLocation, Units[Unit.TargetIndex].LastLocation) <= CombatRange
 				&& HasLineOfSightBetween(Index, Unit.TargetIndex))
 			{
@@ -1413,22 +2329,32 @@ void URTSCombatSimulation::RefreshOcclusionAndTargets(bool bAllowAcquire)
 		// Nearest enemy in range (for occlusion telemetry) and nearest visible enemy (for acquisition).
 		int32 NearestInRange = INDEX_NONE;
 		int32 NearestVisible = INDEX_NONE;
+		int32 NearestVisibleVehicle = INDEX_NONE;
 		double NearestInRangeDist = TNumericLimits<double>::Max();
 		double NearestVisibleDist = TNumericLimits<double>::Max();
+		double NearestVisibleVehicleDist = TNumericLimits<double>::Max();
 		for (int32 Other = 0; Other < Units.Num(); ++Other)
 		{
 			const FUnit& Enemy = Units[Other];
+			if (Enemy.Faction == Unit.Faction)
+			{
+				continue;
+			}
 			if (Unit.Faction == ERTSCombatFaction::Enemy && FogState.IsActive())
 			{
 				// Never read a hidden opponent's state or location while acquiring.
-				if (!ComputeUnitVisibleTo(ERTSCombatFaction::Enemy, Other) || Enemy.Faction == Unit.Faction)
+				if (!ComputeUnitVisibleTo(ERTSCombatFaction::Enemy, Other))
 				{
 					continue;
 				}
 			}
-			else if (Enemy.Faction == Unit.Faction)
+			else if (Unit.Faction != ERTSCombatFaction::Enemy && bNeedsVisibility)
 			{
-				continue;
+				// P8 friendly anti-armor/vehicle units only engage actually visible contacts.
+				if (!ComputeUnitVisibleTo(Unit.Faction, Other))
+				{
+					continue;
+				}
 			}
 			if (!Enemy.bAlive)
 			{
@@ -1444,24 +2370,49 @@ void URTSCombatSimulation::RefreshOcclusionAndTargets(bool bAllowAcquire)
 				NearestInRangeDist = Dist;
 				NearestInRange = Other;
 			}
-			if (HasLineOfSightBetween(Index, Other) && Dist < NearestVisibleDist)
+			const bool bEnemyLos = HasLineOfSightBetween(Index, Other);
+			if (bEnemyLos && Dist < NearestVisibleDist)
 			{
 				NearestVisibleDist = Dist;
 				NearestVisible = Other;
+			}
+			if (bEnemyLos && IsArmoredVehicleUnit(Enemy) && Dist < NearestVisibleVehicleDist)
+			{
+				NearestVisibleVehicleDist = Dist;
+				NearestVisibleVehicle = Other;
 			}
 		}
 		Unit.OccludedThreatKey = (NearestInRange != INDEX_NONE && NearestVisible == INDEX_NONE)
 			? Units[NearestInRange].UnitKey : NAME_None;
 		Unit.bTargetOccluded = !Unit.OccludedThreatKey.IsNone() && Unit.TargetIndex == INDEX_NONE;
+		if (bAntiArmor && bAllowAcquire && !bWithdrawing && !bHasForcedEnemy && NearestVisibleVehicle != INDEX_NONE
+			&& Units.IsValidIndex(Unit.TargetIndex) && !IsArmoredVehicleUnit(Units[Unit.TargetIndex]))
+		{
+			// Anti-armor infantry prioritizes an actually visible legal armored vehicle over infantry.
+			Unit.TargetIndex = NearestVisibleVehicle;
+			EmitEvent(ERTSCombatEventType::TargetAcquired, Unit.UnitKey, Units[NearestVisibleVehicle].UnitKey,
+				static_cast<float>(NearestVisibleVehicleDist), TEXT("Anti-armor switched to visible vehicle"));
+		}
 		if (bHasForcedEnemy)
 		{
 			// Designated target is exclusive while the attack order is active.
 		}
-		else if (bAllowAcquire && !bWithdrawing && Unit.TargetIndex == INDEX_NONE && NearestVisible != INDEX_NONE)
+		else if (bAllowAcquire && !bWithdrawing && Unit.TargetIndex == INDEX_NONE && (NearestVisible != INDEX_NONE || NearestVisibleVehicle != INDEX_NONE))
 		{
-			Unit.TargetIndex = NearestVisible;
-			EmitEvent(ERTSCombatEventType::TargetAcquired, Unit.UnitKey, Units[NearestVisible].UnitKey,
-				static_cast<float>(NearestVisibleDist), TEXT("Acquired visible enemy"));
+			const int32 Acquired = (bAntiArmor && NearestVisibleVehicle != INDEX_NONE) ? NearestVisibleVehicle : NearestVisible;
+			if (Acquired != INDEX_NONE)
+			{
+				Unit.TargetIndex = Acquired;
+				EmitEvent(ERTSCombatEventType::TargetAcquired, Unit.UnitKey, Units[Acquired].UnitKey,
+					static_cast<float>(Acquired == NearestVisibleVehicle ? NearestVisibleVehicleDist : NearestVisibleDist),
+					Acquired == NearestVisibleVehicle ? TEXT("Anti-armor acquired visible vehicle") : TEXT("Acquired visible enemy"));
+			}
+		}
+		// P9: a trusted G7 armored vehicle prefers the coordinated G2 support target while it stays locally legal.
+		if (bAllowAcquire && !bWithdrawing && Unit.Faction == ERTSCombatFaction::Enemy
+			&& Unit.GroupKey == CombatGroupG7Id && IsArmoredVehicleUnit(Unit))
+		{
+			ApplyP9ToTrustedG7Unit(Index);
 		}
 		if (Units.IsValidIndex(Unit.TargetIndex) && Units[Unit.TargetIndex].bAlive)
 		{
@@ -1505,7 +2456,16 @@ void URTSCombatSimulation::FirePulse(int32 AttackerIndex, int32 TargetIndex)
 	{
 		return;
 	}
-	if (Attacker.FireCooldown > 0.0f || Attacker.Energy < EnergyCostPerPulse)
+	const FUnit& Target = Units[TargetIndex];
+	const bool bAttackerVehicle = IsArmoredVehicleUnit(Attacker);
+	const bool bAttackerAntiArmor = IsAntiArmorUnit(Attacker);
+	const bool bTargetVehicle = IsArmoredVehicleUnit(Target);
+	const bool bP9SelectedShot = RTSP9::IsP9SelectedSupportShot(bAttackerVehicle,
+		Attacker.Faction == ERTSCombatFaction::Enemy && Attacker.GroupKey == CombatGroupG7Id,
+		Attacker.bP9SelectedTarget, P9.bAccepted, P9.AcceptedTargetKey, Units[TargetIndex].UnitKey);
+	// P8 special attacks (vehicle gun, anti-armor rocket vs armored vehicle) use Lab reload only; original pulses keep energy.
+	const bool bP8Special = bAttackerVehicle || (bAttackerAntiArmor && bTargetVehicle);
+	if (Attacker.FireCooldown > 0.0f || (!bP8Special && Attacker.Energy < EnergyCostPerPulse))
 	{
 		return;
 	}
@@ -1514,13 +2474,99 @@ void URTSCombatSimulation::FirePulse(int32 AttackerIndex, int32 TargetIndex)
 	{
 		return;
 	}
-	const FUnit& Target = Units[TargetIndex];
+	// P8 friendly units never fire at contacts hidden by the fog layer.
+	if (FogState.IsActive() && Attacker.Faction != ERTSCombatFaction::Enemy && (bAttackerVehicle || bAttackerAntiArmor)
+		&& !ComputeUnitVisibleTo(Attacker.Faction, TargetIndex))
+	{
+		return;
+	}
 	const RTSAI::FSingleUnitFireCheck FireCheck = RTSAI::EvaluateSingleUnitFire(
 		Attacker.bAlive, IsSquadRetreating(Attacker.GroupKey), Units.IsValidIndex(TargetIndex), Target.bAlive,
 		Target.Faction != Attacker.Faction, static_cast<float>(FVector::Dist(Attacker.LastLocation, Target.LastLocation)),
 		CombatRange, HasLineOfSightBetween(AttackerIndex, TargetIndex));
 	if (!FireCheck.bLegal)
 	{
+		return;
+	}
+
+	if (bP8Special)
+	{
+		ARTSSelectionMember* AttackerActor = Attacker.Actor.Get();
+		const ARTSSelectionMember* TargetActor = Target.Actor.Get();
+		if (!AttackerActor || !TargetActor)
+		{
+			return;
+		}
+		if (bAttackerVehicle)
+		{
+			if (bP9SelectedShot)
+			{
+				++P9.SupportFireAttempts;
+			}
+			// Independent turret must finish tracking before the round is released (same 1 degree lock as the lab).
+			const FVector AimPoint = GetUnitAnchor(TargetIndex);
+			const FVector Loc = AttackerActor->GetActorLocation();
+			const FVector To = AimPoint - Loc;
+			const float DistXY = FVector2D(To.X, To.Y).Size();
+			if (DistXY > 1.0f)
+			{
+				const float DesiredYaw = FMath::UnwindDegrees(FMath::RadiansToDegrees(FMath::Atan2(To.Y, To.X)));
+				const float YawErr = FMath::Abs(FMath::FindDeltaAngleDegrees(AttackerActor->GetTurretYawWorld(), DesiredYaw));
+				const float DesiredPitch = FMath::Clamp(FMath::RadiansToDegrees(FMath::Atan2(AimPoint.Z - (Loc.Z + 176.0f), FMath::Max(DistXY, 1.0f))), -14.0f, 8.0f);
+				const float PitchErr = FMath::Abs(DesiredPitch - AttackerActor->GetBarrelPitch());
+				if (YawErr > P8AimToleranceDeg || PitchErr > P8AimToleranceDeg)
+				{
+					return;
+				}
+			}
+		}
+		// Reuse the original shared P8 directional armor rule (same function as the lab), with real positions/facing.
+		const FVector AttackerLoc = AttackerActor->GetActorLocation();
+		const FVector TargetLoc = TargetActor->GetActorLocation();
+		const FVector ShooterPos = bAttackerVehicle ? AttackerActor->GetMuzzleWorldLocation() : AttackerLoc;
+		const FVector2D Shooter2D(ShooterPos.X, ShooterPos.Y);
+		const FVector2D Target2D(TargetLoc.X, TargetLoc.Y);
+		const float TargetHullYaw = TargetActor->GetHullYawWorld();
+		const float TargetYawDeg = bTargetVehicle ? TargetHullYaw : TargetActor->GetActorRotation().Yaw;
+		const FP8ArmorOutcome ArmorResult = ARTSVehicleLabGameMode::EvaluateArmor(Target2D, TargetYawDeg, Shooter2D, bTargetVehicle);
+		float HealthBefore = 0.0f;
+		if (Units.IsValidIndex(TargetIndex))
+		{
+			HealthBefore = Units[TargetIndex].Health;
+		}
+		Attacker.FireCooldown = bAttackerVehicle ? ARTSVehicleLabGameMode::VehicleReloadSeconds : ARTSVehicleLabGameMode::SquadReloadSeconds;
+		++Attacker.ShotsFired;
+		++TotalShotsFired;
+		AttackerActor->NotifyCombatShot();
+		EmitEvent(ERTSCombatEventType::FirePulse, Attacker.UnitKey, Units[TargetIndex].UnitKey, ArmorResult.Damage,
+			FString::Printf(TEXT("P8 fire zone=%s obliquity=%.1f armor=%.1f %s dmg=%.0f"),
+				*ArmorResult.ZoneLabel, ArmorResult.ObliquityDeg, ArmorResult.EffectiveArmor, *ArmorResult.ResultLabel, ArmorResult.Damage));
+		float Applied = 0.0f;
+		if (ArmorResult.bPenetrated && ArmorResult.Damage > 0.0f && Units.IsValidIndex(TargetIndex) && Units[TargetIndex].bAlive)
+		{
+			Applied = ApplyDamage(TargetIndex, ArmorResult.Damage, AttackerIndex);
+		}
+		const float HealthAfter = Units.IsValidIndex(TargetIndex) ? Units[TargetIndex].Health : 0.0f;
+		UE_LOG(LogTemp, Warning, TEXT("[P8Combat] Fire shooter=%s role=%s target=%s role=%s zone=%s obliquity=%.1f armor=%.1f pen=%d dmg=%.0f applied=%.0f hp=%.1f->%.1f shooterPos=(%.0f,%.0f) targetPos=(%.0f,%.0f) shooterYaw=%.1f targetYaw=%.1f targetHullYaw=%.1f"),
+			*Attacker.UnitKey.ToString(), bAttackerVehicle ? TEXT("ArmoredVehicle") : TEXT("AntiArmorInfantry"),
+			*Units[TargetIndex].UnitKey.ToString(), bTargetVehicle ? TEXT("ArmoredVehicle") : TEXT("Infantry"),
+			*ArmorResult.ZoneLabel, ArmorResult.ObliquityDeg, ArmorResult.EffectiveArmor, ArmorResult.bPenetrated ? 1 : 0, ArmorResult.Damage, Applied,
+			HealthBefore, HealthAfter, Shooter2D.X, Shooter2D.Y, Target2D.X, Target2D.Y,
+			AttackerActor->GetActorRotation().Yaw, TargetYawDeg, TargetHullYaw);
+		if (bP9SelectedShot)
+		{
+			const bool bTargetDied = !Units[TargetIndex].bAlive;
+			++P9.SupportShots;
+			P9.LastFireTargetKey = Units[TargetIndex].UnitKey;
+			P9.LastFireTime = ElapsedSeconds;
+			P9.LastFireDamage = Applied;
+			if (Applied > 0.0f) { ++P9.SupportHits; P9.SupportDamageApplied += Applied; }
+			if (bTargetDied) { ++P9.SupportKills; }
+			UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f fire shooter=%s target=%s zone=%s pen=%d dmg=%.0f applied=%.0f hp=%.1f->%.1f kill=%d attempts=%d shots=%d hits=%d"),
+				ElapsedSeconds, *Attacker.UnitKey.ToString(), *Units[TargetIndex].UnitKey.ToString(), *ArmorResult.ZoneLabel,
+				ArmorResult.bPenetrated ? 1 : 0, ArmorResult.Damage, Applied, HealthBefore, HealthAfter, bTargetDied ? 1 : 0,
+				P9.SupportFireAttempts, P9.SupportShots, P9.SupportHits);
+		}
 		return;
 	}
 
@@ -1534,8 +2580,17 @@ void URTSCombatSimulation::FirePulse(int32 AttackerIndex, int32 TargetIndex)
 	{
 		Actor->NotifyCombatShot();
 	}
-	const FString PulseText = FString::Printf(TEXT("Energy pulse fired energy=%.1f"), Attacker.Energy);
-	EmitEvent(ERTSCombatEventType::FirePulse, Attacker.UnitKey, Units[TargetIndex].UnitKey, PulseDamage, PulseText);
+	if (bTargetVehicle)
+	{
+		// Ordinary infantry energy pulses are not anti-armor rounds and cannot damage armored vehicles.
+		EmitEvent(ERTSCombatEventType::FirePulse, Attacker.UnitKey, Units[TargetIndex].UnitKey, 0.0f,
+			TEXT("Ordinary pulse ineffective against armored vehicle"));
+	}
+	else
+	{
+		const FString PulseText = FString::Printf(TEXT("Energy pulse fired energy=%.1f"), Attacker.Energy);
+		EmitEvent(ERTSCombatEventType::FirePulse, Attacker.UnitKey, Units[TargetIndex].UnitKey, PulseDamage, PulseText);
+	}
 	if (Attacker.Energy < EnergyCostPerPulse && !Attacker.bRecharging)
 	{
 		Attacker.bRecharging = true;
@@ -1543,7 +2598,10 @@ void URTSCombatSimulation::FirePulse(int32 AttackerIndex, int32 TargetIndex)
 		EmitEvent(ERTSCombatEventType::EnergyDepleted, Attacker.UnitKey, NAME_None, Attacker.Energy,
 			TEXT("Energy below pulse cost; recharging"));
 	}
-	ApplyDamage(TargetIndex, PulseDamage, AttackerIndex);
+	if (!bTargetVehicle)
+	{
+		ApplyDamage(TargetIndex, PulseDamage, AttackerIndex);
+	}
 }
 
 float URTSCombatSimulation::ApplyDamage(int32 TargetIndex, float Amount, int32 SourceIndex, float SuppressionMultiplier)
@@ -1670,6 +2728,11 @@ void URTSCombatSimulation::ApplyTerminalOutcome(ERTSCombatOutcome NewOutcome, ER
 			FString::Printf(TEXT("[EnemyAI] t=%.2f terminal_lock all_commands_frozen outcome=%d reason=%s"), ElapsedSeconds, int32(Outcome), *ReasonText));
 	}
 	ReleaseGarrisonForTerminal();
+	if (P9.bRequestActive || P9.bAccepted)
+	{
+		++P9.OtherReleases;
+		P9Release(TEXT("terminal"), true);
+	}
 	EnemyAIStates.Remove(EnemyAIGroupId);
 	GEnemyCaptureAIStates.Remove(this);
 	// Terminal settlement: clear only current-target/engagement state; keep cumulative stats and event history.
@@ -1704,23 +2767,10 @@ void URTSCombatSimulation::UpdateOutcome()
 	{
 		return;
 	}
-	int32 FriendlyAlive = 0;
-	int32 EnemyAlive = 0;
-	for (const FUnit& Unit : Units)
-	{
-		if (!Unit.bAlive)
-		{
-			continue;
-		}
-		if (Unit.Faction == ERTSCombatFaction::Friendly)
-		{
-			++FriendlyAlive;
-		}
-		else
-		{
-			++EnemyAlive;
-		}
-	}
+	// P8: win/loss follows the original infantry elimination flow; a lone surviving vehicle never fakes a victory
+	// and an enemy vehicle is never substituted for enemy infantry.
+	const int32 FriendlyAlive = CountAliveInfantry(ERTSCombatFaction::Friendly);
+	const int32 EnemyAlive = CountAliveInfantry(ERTSCombatFaction::Enemy);
 	ERTSCombatOutcome NewOutcome = ERTSCombatOutcome::Ongoing;
 	FString ReasonText;
 	if (FriendlyAlive == 0 && EnemyAlive == 0)
@@ -1766,6 +2816,11 @@ void URTSCombatSimulation::SampleCapturePresence(bool& bOutFriendlyPresent, bool
 		{
 			continue;
 		}
+		// P8: only infantry can hold/contest capture zones; vehicles never substitute for infantry.
+		if (Actor->IsArmoredVehicle())
+		{
+			continue;
+		}
 		const FVector Location = Actor->GetActorLocation();
 		if (!RTSCaptureRules::IsUnitEligible(Location, true, false, CaptureConfig))
 		{
@@ -1790,6 +2845,11 @@ int32 URTSCombatSimulation::CountEvacEligibleFriendlies() const
 		{
 			continue;
 		}
+		// P8: evacuation presence counts infantry only; vehicles never count toward evacuation.
+		if (Actor->IsArmoredVehicle())
+		{
+			continue;
+		}
 		if (RTSCaptureRules::IsUnitEvacEligible(Actor->GetActorLocation(), true, false, CampaignConfig))
 		{
 			++Count;
@@ -1807,14 +2867,7 @@ void URTSCombatSimulation::UpdateCampaignAndOutcome(double EffectiveMatchDeltaSe
 	bool bFriendlyPresent = false;
 	bool bEnemyPresent = false;
 	SampleCapturePresence(bFriendlyPresent, bEnemyPresent);
-	int32 FriendlyAlive = 0;
-	for (const FUnit& Unit : Units)
-	{
-		if (Unit.bAlive && Unit.Faction == ERTSCombatFaction::Friendly)
-		{
-			++FriendlyAlive;
-		}
-	}
+	const int32 FriendlyAlive = CountAliveInfantry(ERTSCombatFaction::Friendly);
 	const int32 EvacEligible = CountEvacEligibleFriendlies();
 	RTSCaptureRules::AdvanceCampaign(CampaignState, CampaignConfig, EffectiveMatchDeltaSeconds,
 		bFriendlyPresent, bEnemyPresent, FriendlyAlive, EvacEligible);
@@ -1847,14 +2900,8 @@ void URTSCombatSimulation::UpdateCaptureAndOutcome(double EffectiveMatchDeltaSec
 	bool bFriendlyPresent = false;
 	bool bEnemyPresent = false;
 	SampleCapturePresence(bFriendlyPresent, bEnemyPresent);
-	int32 FriendlyAlive = 0;
-	int32 EnemyAlive = 0;
-	for (const FUnit& Unit : Units)
-	{
-		if (!Unit.bAlive) { continue; }
-		if (Unit.Faction == ERTSCombatFaction::Friendly) { ++FriendlyAlive; }
-		else { ++EnemyAlive; }
-	}
+	const int32 FriendlyAlive = CountAliveInfantry(ERTSCombatFaction::Friendly);
+	const int32 EnemyAlive = CountAliveInfantry(ERTSCombatFaction::Enemy);
 	RTSCaptureRules::AdvanceState(CaptureState, CaptureConfig, EffectiveMatchDeltaSeconds,
 		bFriendlyPresent, bEnemyPresent, FriendlyAlive, EnemyAlive);
 	if (!CaptureState.bResolved)
@@ -2063,6 +3110,10 @@ bool URTSCombatSimulation::SetCoverSegmentEnabled(FName SegmentId, bool bEnabled
 
 bool URTSCombatSimulation::IsUnitInCoverNow(const FUnit& Unit) const
 {
+	if (IsArmoredVehicleUnit(Unit))
+	{
+		return false;
+	}
 	if (!Unit.bAlive || Unit.CoverSegmentId.IsNone() || Unit.CoverSlotIndex == INDEX_NONE
 		|| Unit.bCoverMoving || !Unit.bCoverArrived)
 	{
@@ -2147,6 +3198,11 @@ void URTSCombatSimulation::ComputeCoverProtection(const FUnit& Target, const FVe
 	OutDamageScale = 1.0f;
 	OutSuppressionScale = 1.0f;
 	bOutProtected = false;
+	// P8: armored vehicles never occupy cover or gain cover protection.
+	if (IsArmoredVehicleUnit(Target))
+	{
+		return;
+	}
 	if (IsUnitGarrisonProtectedNow(Target))
 	{
 		// Building cover reuses the existing light cover tier; it replaces (never stacks with) wall/container cover.
@@ -2199,9 +3255,59 @@ bool URTSCombatSimulation::AssignCoverForGroupInternal(FName GroupKey, FName Pre
 	FSquadState* Squad = FindSquad(GroupKey);
 	const bool bEnemyAI = bAllowEnemyAI && Squad && Squad->Faction == ERTSCombatFaction::Enemy && GroupKey == EnemyAIGroupId;
 	const bool bCaptureZoneCover = bCaptureEnabled && !(bCampaignEnabled && CampaignState.Phase == ERTSCampaignPhase::Evacuate);
-	if (!Squad || (!bEnemyAI && Squad->Faction != ERTSCombatFaction::Friendly) || CountAliveInSquad(GroupKey) <= 0 || Squad->bRetreating || IsSquadRetreating(GroupKey))
+	if (!Squad || (!bEnemyAI && Squad->Faction != ERTSCombatFaction::Friendly) || CountAliveInSquad(GroupKey) <= 0 || Squad->bRetreating || Squad->bRetreatDoorPending || IsSquadRetreating(GroupKey))
 	{
 		return false;
+	}
+	// P8: vehicles cannot occupy cover; only groups with living infantry are eligible.
+	if (CountAliveInfantryInGroup(GroupKey) <= 0)
+	{
+		return false;
+	}
+	// P6 indoor C is two-stage: first issue a real Move order to the verified west exit point (same as B leave),
+	// wait until that exact Move sequence arrives with nobody still physically inside and no replacement/queued
+	// successor, then run the original cover selection once preserving PreferredSegmentId.
+	if (!bEnemyAI && IsCampaignOutpostDoorActive() && HasAliveMemberInsideCampaignOutpost(GroupKey))
+	{
+		URTSSquadMovementSubsystem* Movement = World->GetSubsystem<URTSSquadMovementSubsystem>();
+		if (!Movement)
+		{
+			return false;
+		}
+		if (FGarrisonCoverWait* ExistingWait = Garrison.DoorCoverWait.Find(GroupKey))
+		{
+			if (!PreferredSegmentId.IsNone())
+			{
+				ExistingWait->PreferredSegmentId = PreferredSegmentId;
+			}
+			UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=wait group=%s preferred=%s seq=%llu door=%s alpha=%.2f t=%.2f"),
+				*GroupKey.ToString(), ExistingWait->PreferredSegmentId.IsNone() ? TEXT("auto") : *ExistingWait->PreferredSegmentId.ToString(),
+				static_cast<unsigned long long>(ExistingWait->LeaveSequence),
+				RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds);
+			return true;
+		}
+		FRTSSquadOrder LeaveOrder;
+		LeaveOrder.Type = ERTSSquadOrderType::Move;
+		LeaveOrder.Source = ERTSSquadOrderSource::Player;
+		LeaveOrder.Destination = Garrison.ExitLocation;
+		LeaveOrder.Formation = ERTSFormation::Compact;
+		const FRTSSquadFeedback Feedback = Movement->SubmitOrder(GroupKey, LeaveOrder);
+		if (Feedback.Result != ERTSSquadOrderResult::Accepted)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=leave_rejected group=%s preferred=%s result=%s t=%.2f"),
+				*GroupKey.ToString(), PreferredSegmentId.IsNone() ? TEXT("auto") : *PreferredSegmentId.ToString(),
+				SquadOrderResultName(Feedback.Result), ElapsedSeconds);
+			return false;
+		}
+		FGarrisonCoverWait Wait;
+		Wait.PreferredSegmentId = PreferredSegmentId;
+		Wait.LeaveSequence = Feedback.Sequence;
+		Garrison.DoorCoverWait.Add(GroupKey, Wait);
+		UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=leave group=%s preferred=%s seq=%llu dest=(%.0f,%.0f,%.0f) door=%s alpha=%.2f t=%.2f"),
+			*GroupKey.ToString(), PreferredSegmentId.IsNone() ? TEXT("auto") : *PreferredSegmentId.ToString(),
+			static_cast<unsigned long long>(Feedback.Sequence), Garrison.ExitLocation.X, Garrison.ExitLocation.Y, Garrison.ExitLocation.Z,
+			RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds);
+		return true;
 	}
 	if (bEnemyAI)
 	{
@@ -2223,7 +3329,7 @@ bool URTSCombatSimulation::AssignCoverForGroupInternal(FName GroupKey, FName Pre
 	for (int32 Index = 0; Index < Units.Num(); ++Index)
 	{
 		const FUnit& Unit = Units[Index];
-		if (!Unit.bAlive || Unit.GroupKey != GroupKey)
+		if (!Unit.bAlive || Unit.GroupKey != GroupKey || IsArmoredVehicleUnit(Unit))
 		{
 			continue;
 		}
@@ -2771,6 +3877,17 @@ void URTSCombatSimulation::UpdateCoverStates(float Dt)
 		const FVector Current = Actor->GetActorLocation();
 		if (Unit.bCoverMoving)
 		{
+			// P6 door linkage for cover movement (not driven by squad movement orders): keep the west door requested
+			// while moving across the outpost boundary until the member has left.
+			if (IsCampaignOutpostDoorActive())
+			{
+				const bool bNowInside = IsPointInsideCampaignOutpost(Current);
+				const bool bSlotInside = IsPointInsideCampaignOutpost(Unit.CoverSlotLocation);
+				if (bNowInside != bSlotInside)
+				{
+					RequestCampaignOutpostDoor(RTSGarrison::MakeDoorRequester(TEXT("CoverMove"), Unit.GroupKey));
+				}
+			}
 			if (MoveUnitTowardCover(UnitIndex, Dt))
 			{
 				Unit.bCoverMoving = false;
@@ -2924,6 +4041,273 @@ bool URTSCombatSimulation::FindEnemyMoveDestination(const FVector& Desired, cons
 	return false;
 }
 
+// P9-specific destination check: reuses the original ring/slot/centroid-path algorithm, then spends a bounded
+// path-check budget on real member positions -> real formation slots, and falls back to a reachable intermediate point.
+bool URTSCombatSimulation::FindP9MoveDestination(FName GroupKey, const FVector& Desired, const FVector& Centroid, int32 AliveCount,
+	const TArray<FVector>& AvoidLocations, float AvoidRadius,
+	const TArray<FP9SquadFailureRecord>& FailureRecords, float FailureRadius,
+	int32 PathCheckBudget, FVector& OutDestination, bool& bOutIntermediate, int32& OutPathChecks) const
+{
+	bOutIntermediate = false;
+	OutPathChecks = 0;
+	UWorld* World = const_cast<UWorld*>(GetWorld());
+	if (!World || AliveCount <= 0 || PathCheckBudget <= 0)
+	{
+		return false;
+	}
+	TArray<FVector> MemberLocations;
+	MemberLocations.Reserve(AliveCount);
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.bAlive && Unit.Faction == ERTSCombatFaction::Enemy && Unit.GroupKey == GroupKey && !IsArmoredVehicleUnit(Unit))
+		{
+			MemberLocations.Add(Unit.Actor.IsValid() ? Unit.Actor->GetActorLocation() : Unit.LastLocation);
+		}
+	}
+	if (MemberLocations.Num() <= 0)
+	{
+		return false;
+	}
+	const int32 MemberCount = MemberLocations.Num();
+	int32 Budget = FMath::Max(0, PathCheckBudget);
+	const int32 NeededPerCandidate = 1 + FMath::Min(MemberCount, RTSP9Tactics::MaxMembersPathChecked);
+	const auto IsExcludedPoint = [&](const FVector& Point) -> bool
+	{
+		for (const FVector& Avoid : AvoidLocations)
+		{
+			if (FVector::Dist2D(Point, Avoid) < AvoidRadius)
+			{
+				return true;
+			}
+		}
+		for (const FP9SquadFailureRecord& Failure : FailureRecords)
+		{
+			if (FVector::Dist2D(Point, Failure.Location) < FailureRadius)
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	auto ValidateFormationAt = [&](const FVector& Ground, TArray<FVector>* OutCentroidPath) -> bool
+	{
+		if (Budget < NeededPerCandidate)
+		{
+			return false;
+		}
+		if (FMath::Abs(Ground.X) > 8600.0 || FMath::Abs(Ground.Y) > 7100.0 || IsExcludedPoint(Ground))
+		{
+			return false;
+		}
+		FVector Facing = Ground - Centroid;
+		Facing.Z = 0.0;
+		Facing = Facing.GetSafeNormal2D();
+		if (Facing.IsNearlyZero())
+		{
+			Facing = FVector::ForwardVector;
+		}
+		const TArray<FVector> Slots = FRTSFormationPlanner::MakeSlots(ERTSFormation::Loose, MemberCount, Ground, Facing);
+		if (Slots.Num() != MemberCount)
+		{
+			return false;
+		}
+		TArray<FVector> SlotGrounds;
+		SlotGrounds.Reserve(MemberCount);
+		for (const FVector& Slot : Slots)
+		{
+			FVector SlotGround = FVector::ZeroVector;
+			if (FMath::Abs(Slot.X) > 8800.0 || FMath::Abs(Slot.Y) > 7300.0
+				|| !FRTSFormationPlanner::ProjectGround(*World, FVector(Slot.X, Slot.Y, Ground.Z + 20.0), 90.0, SlotGround)
+				|| !FRTSFormationPlanner::IsClear(*World, SlotGround)
+				|| FMath::Abs(SlotGround.Z - Ground.Z) > FRTSFormationPlanner::MaxStep
+				|| IsExcludedPoint(SlotGround))
+			{
+				return false;
+			}
+			SlotGrounds.Add(SlotGround);
+		}
+		if (Budget <= 0)
+		{
+			return false;
+		}
+		TArray<FVector> Path;
+		--Budget;
+		++OutPathChecks;
+		if (!FRTSFormationPlanner::FindPath(*World, Centroid, Ground, Path) || Path.IsEmpty())
+		{
+			return false;
+		}
+		if (OutCentroidPath)
+		{
+			*OutCentroidPath = Path;
+		}
+		struct FAssignPair
+		{
+			double DistSq = 0.0;
+			int32 Member = 0;
+			int32 Slot = 0;
+		};
+		TArray<FAssignPair> Pairs;
+		Pairs.Reserve(MemberCount * MemberCount);
+		for (int32 M = 0; M < MemberCount; ++M)
+		{
+			for (int32 S = 0; S < MemberCount; ++S)
+			{
+				FAssignPair Pair;
+				Pair.DistSq = FVector::DistSquared2D(MemberLocations[M], SlotGrounds[S]);
+				Pair.Member = M;
+				Pair.Slot = S;
+				Pairs.Add(Pair);
+			}
+		}
+		Pairs.Sort([](const FAssignPair& A, const FAssignPair& B)
+		{
+			if (A.DistSq != B.DistSq) { return A.DistSq < B.DistSq; }
+			return A.Member != B.Member ? A.Member < B.Member : A.Slot < B.Slot;
+		});
+		TArray<int32> MemberSlot;
+		MemberSlot.Init(-1, MemberCount);
+		TArray<bool> SlotTaken;
+		SlotTaken.Init(false, MemberCount);
+		int32 Assigned = 0;
+		for (const FAssignPair& Pair : Pairs)
+		{
+			if (MemberSlot[Pair.Member] == -1 && !SlotTaken[Pair.Slot])
+			{
+				MemberSlot[Pair.Member] = Pair.Slot;
+				SlotTaken[Pair.Slot] = true;
+				if (++Assigned == MemberCount) { break; }
+			}
+		}
+		if (Assigned != MemberCount)
+		{
+			return false;
+		}
+		TArray<int32> CheckOrder;
+		CheckOrder.Reserve(MemberCount);
+		for (int32 M = 0; M < MemberCount; ++M) { CheckOrder.Add(M); }
+		CheckOrder.Sort([&](int32 A, int32 B)
+		{
+			const double DA = FVector::DistSquared2D(MemberLocations[A], SlotGrounds[MemberSlot[A]]);
+			const double DB = FVector::DistSquared2D(MemberLocations[B], SlotGrounds[MemberSlot[B]]);
+			return DA == DB ? A < B : DA > DB;
+		});
+		const int32 ToCheck = FMath::Min(MemberCount, RTSP9Tactics::MaxMembersPathChecked);
+		for (int32 Index = 0; Index < ToCheck; ++Index)
+		{
+			if (Budget <= 0)
+			{
+				return false;
+			}
+			const int32 M = CheckOrder[Index];
+			TArray<FVector> MemberPath;
+			--Budget;
+			++OutPathChecks;
+			if (!FRTSFormationPlanner::FindPath(*World, MemberLocations[M], SlotGrounds[MemberSlot[M]], MemberPath) || MemberPath.IsEmpty())
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	auto TryCandidate = [&](const FVector& BaseCandidate, FVector& OutGround, bool& bOutWaypoint) -> bool
+	{
+		if (FMath::Abs(BaseCandidate.X) > 8600.0 || FMath::Abs(BaseCandidate.Y) > 7100.0)
+		{
+			return false;
+		}
+		FVector Ground = FVector::ZeroVector;
+		if (!FRTSFormationPlanner::ProjectGround(*World, FVector(BaseCandidate.X, BaseCandidate.Y, Centroid.Z + 20.0), 200.0, Ground)
+			|| !FRTSFormationPlanner::IsClear(*World, Ground) || IsExcludedPoint(Ground))
+		{
+			return false;
+		}
+		TArray<FVector> CentroidPath;
+		if (ValidateFormationAt(Ground, &CentroidPath))
+		{
+			OutGround = Ground;
+			bOutWaypoint = false;
+			return true;
+		}
+		if (CentroidPath.IsEmpty() || Budget < NeededPerCandidate)
+		{
+			return false;
+		}
+		// Dynamic intermediate point along the actually reachable centroid route (never past the failed goal).
+		TArray<FVector> RoutePoints;
+		RoutePoints.Reserve(CentroidPath.Num() + 1);
+		RoutePoints.Add(Centroid);
+		for (const FVector& Point : CentroidPath) { RoutePoints.Add(Point); }
+		double TotalLength = 0.0;
+		for (int32 Index = 1; Index < RoutePoints.Num(); ++Index)
+		{
+			TotalLength += FVector::Dist2D(RoutePoints[Index - 1], RoutePoints[Index]);
+		}
+		if (TotalLength < 400.0)
+		{
+			return false;
+		}
+		const double TargetDistance = FMath::Clamp(TotalLength * 0.6, 250.0, FMath::Max(250.0, TotalLength - 300.0));
+		double Accumulated = 0.0;
+		FVector Intermediate = Centroid;
+		for (int32 Index = 1; Index < RoutePoints.Num(); ++Index)
+		{
+			const FVector& Prev = RoutePoints[Index - 1];
+			const FVector& Cur = RoutePoints[Index];
+			const double Segment = FVector::Dist2D(Prev, Cur);
+			if (Segment <= 1.0e-3) { continue; }
+			if (Accumulated + Segment >= TargetDistance)
+			{
+				Intermediate = FMath::Lerp(Prev, Cur, (TargetDistance - Accumulated) / Segment);
+				break;
+			}
+			Accumulated += Segment;
+			Intermediate = Cur;
+		}
+		if (FVector::Dist2D(Intermediate, Centroid) < 200.0)
+		{
+			return false;
+		}
+		FVector IntermediateGround = FVector::ZeroVector;
+		if (!FRTSFormationPlanner::ProjectGround(*World, FVector(Intermediate.X, Intermediate.Y, Centroid.Z + 60.0), 160.0, IntermediateGround)
+			|| !FRTSFormationPlanner::IsClear(*World, IntermediateGround) || IsExcludedPoint(IntermediateGround))
+		{
+			return false;
+		}
+		if (ValidateFormationAt(IntermediateGround, nullptr))
+		{
+			OutGround = IntermediateGround;
+			bOutWaypoint = true;
+			return true;
+		}
+		return false;
+	};
+	constexpr int32 MaxRings = 5;
+	for (int32 CandidateIndex = 0; CandidateIndex <= MaxRings * 8; ++CandidateIndex)
+	{
+		if (Budget < NeededPerCandidate)
+		{
+			break;
+		}
+		FVector Candidate = Desired;
+		if (CandidateIndex > 0)
+		{
+			const int32 Ring = 1 + (CandidateIndex - 1) / 8;
+			const double Angle = ((CandidateIndex - 1) % 8) * UE_PI / 4.0;
+			Candidate = Desired + FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0.0) * (Ring * 280.0);
+		}
+		FVector Ground = FVector::ZeroVector;
+		bool bWaypoint = false;
+		if (TryCandidate(Candidate, Ground, bWaypoint))
+		{
+			OutDestination = Ground;
+			bOutIntermediate = bWaypoint;
+			return true;
+		}
+	}
+	return false;
+}
+
 void URTSCombatSimulation::UpdateEnemyAI(float Dt, bool bAllowAcquire)
 {
 	UWorld* World = GetWorld();
@@ -2936,6 +4320,7 @@ void URTSCombatSimulation::UpdateEnemyAI(float Dt, bool bAllowAcquire)
 	FSquadState* Squad = FindSquad(GroupKey);
 	if (!Squad || Squad->Faction != ERTSCombatFaction::Enemy || CountAliveInSquad(GroupKey) <= 0)
 	{
+		if (P9.bRequestActive || P9.bAccepted) { ++P9.G2RetreatReleases; P9Release(TEXT("g2_gone"), true); }
 		EnemyAIStates.Remove(GroupKey);
 		return;
 	}
@@ -3013,6 +4398,7 @@ void URTSCombatSimulation::UpdateEnemyAI(float Dt, bool bAllowAcquire)
 			EmitEnemyAIEvent(GroupKey, NAME_None, Squad->Morale,
 				FString::Printf(TEXT("[EnemyAI] t=%.2f suspend reason=retreating suppression=%.1f morale=%.1f"), ElapsedSeconds, Squad->Suppression, Squad->Morale));
 		}
+		if (P9.bRequestActive || P9.bAccepted) { ++P9.G2RetreatReleases; P9Release(TEXT("g2_retreat"), true); }
 		return;
 	}
 	if (AI.bWasRetreating)
@@ -3362,6 +4748,9 @@ void URTSCombatSimulation::UpdateEnemyAI(float Dt, bool bAllowAcquire)
 			}
 		}
 	}
+
+	// P9: G2 publishes a jointly supportable visible target to G7 at the same AI decision cadence.
+	UpdateP9G2Publish(Now, AI, Centroid, bAllowAcquire);
 
 	const int32 Occupied = CountCoverOccupiedForGroup(GroupKey);
 	const FName AssignedSegment = GroupCoverSegment.FindRef(GroupKey);
@@ -3881,6 +5270,1238 @@ void URTSCombatSimulation::UpdateEnemyAI(float Dt, bool bAllowAcquire)
 	IssueEnemyOrder(false, Destination, Reason, static_cast<float>(DistToTarget));
 }
 
+int32 URTSCombatSimulation::CountAliveArmoredVehiclesInGroup(FName GroupKey) const
+{
+	int32 Count = 0;
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.bAlive && Unit.GroupKey == GroupKey && Unit.Faction == ERTSCombatFaction::Enemy && IsArmoredVehicleUnit(Unit))
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+void URTSCombatSimulation::UpdateP9SquadDispatch(float Dt, bool bAllowAcquire)
+{
+	UWorld* World = GetWorld();
+	URTSSquadMovementSubsystem* Movement = World ? World->GetSubsystem<URTSSquadMovementSubsystem>() : nullptr;
+	if (!World || !Movement || !bScenarioStarted || Outcome != ERTSCombatOutcome::Ongoing || IsCampaignBriefingFrozen() || World->IsPaused())
+	{
+		return;
+	}
+	// Briefing/buffer freeze: no evaluation and no orders until weapons are live; terminal handled above.
+	if (bBufferActive || !bAllowAcquire)
+	{
+		return;
+	}
+	const float RawDecisionInterval = CVarRTSAIDecisionInterval.GetValueOnGameThread();
+	if (!RTSAI::StepDecisionClock(P9TacticsDecisionAccumulator, Dt, RawDecisionInterval))
+	{
+		return;
+	}
+	const float Now = ElapsedSeconds;
+	int32 PathCheckBudgetRemaining = RTSP9Tactics::PathCheckBudgetPerDecisionTick;
+	auto RecordDestinationFailure = [&](FP9SquadDispatchState& State, FName GroupKey, const FVector& FailedDestination, const TCHAR* Reason)
+	{
+		RTSP9Tactics::AddFailureRecord(State.DestinationFailures, FailedDestination, Now);
+		++State.ConsecutiveFailures;
+		const RTSP9Tactics::FFailureDecision Response = RTSP9Tactics::PlanFailureResponse(State.ConsecutiveFailures);
+		State.bRouteInvalid = Response.bRouteInvalid;
+		State.bClaimActive = false;
+		State.ClaimedDestination = FVector::ZeroVector;
+		State.bArrivedAtMission = false;
+		State.bTrackedIntermediate = false;
+		if (Response.bStandby)
+		{
+			State.ForcedStandbyUntil = Now + RTSP9Tactics::StandbyAfterFailuresSeconds;
+			State.NextActionTime = FMath::Max(State.NextActionTime, State.ForcedStandbyUntil);
+			State.Role = static_cast<uint8>(RTSP9Tactics::ERole::Standby);
+			State.bHasDecision = false;
+			State.bNeedsReevaluation = false;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f standby squad=%s reason=%s fails=%d release_claim=1 retry=%.1f dest=(%.0f,%.0f)"),
+				Now, *GroupKey.ToString(), Reason, State.ConsecutiveFailures, Response.BackoffSeconds, FailedDestination.X, FailedDestination.Y);
+		}
+		else
+		{
+			State.NextActionTime = FMath::Max(State.NextActionTime, Now + Response.BackoffSeconds);
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f failure squad=%s reason=%s fails=%d release_claim=1 retry=%.1f dest=(%.0f,%.0f)"),
+				Now, *GroupKey.ToString(), Reason, State.ConsecutiveFailures, Response.BackoffSeconds, FailedDestination.X, FailedDestination.Y);
+		}
+	};
+
+	// Dynamic discovery from registered enemy infantry only; exclude dedicated G2 AI, vehicles and friendly/player groups.
+	struct FGroupAggregate
+	{
+		FName GroupKey = NAME_None;
+		FVector CentroidSum = FVector::ZeroVector;
+		int32 InfantryAlive = 0;
+		int32 VehiclesAlive = 0;
+	};
+	TMap<FName, FGroupAggregate> Aggregates;
+	for (const FUnit& Unit : Units)
+	{
+		if (!Unit.bAlive || Unit.Faction != ERTSCombatFaction::Enemy || Unit.GroupKey.IsNone())
+		{
+			continue;
+		}
+		const FVector Location = Unit.Actor.IsValid() ? Unit.Actor->GetActorLocation() : Unit.LastLocation;
+		FGroupAggregate& Aggregate = Aggregates.FindOrAdd(Unit.GroupKey);
+		Aggregate.GroupKey = Unit.GroupKey;
+		if (IsArmoredVehicleUnit(Unit))
+		{
+			++Aggregate.VehiclesAlive;
+		}
+		else
+		{
+			Aggregate.CentroidSum += Location;
+			++Aggregate.InfantryAlive;
+		}
+	}
+	TArray<FName> EligibleKeys;
+	for (const TPair<FName, FGroupAggregate>& Pair : Aggregates)
+	{
+		const FGroupAggregate& Aggregate = Pair.Value;
+		if (Aggregate.GroupKey.IsNone() || Aggregate.InfantryAlive <= 0 || Aggregate.VehiclesAlive > 0)
+		{
+			continue;
+		}
+		if (Aggregate.GroupKey == EnemyAIGroupId || EnemyAIStates.Contains(Aggregate.GroupKey))
+		{
+			continue;
+		}
+		EligibleKeys.Add(Aggregate.GroupKey);
+	}
+	for (auto It = P9TacticsSquads.CreateIterator(); It; ++It)
+	{
+		if (EligibleKeys.Contains(It.Key()))
+		{
+			continue;
+		}
+		FP9SquadDispatchState& State = It.Value();
+		if (!State.bLostLogged && State.InitialAlive > 0)
+		{
+			State.bLostLogged = true;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f squad_lost squad=%s role=%s accepts=%d fails=%d"),
+				Now, *It.Key().ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)), State.AcceptCount, State.FailCount);
+		}
+		It.RemoveCurrent();
+	}
+	if (EligibleKeys.Num() == 0)
+	{
+		return; // no eligible squads: quiet degradation, no orders and no errors
+	}
+	EligibleKeys.Sort([](const FName& A, const FName& B) { return A.ToString() < B.ToString(); });
+
+	const float MemorySeconds = FogState.IsActive() ? FogState.GetConfig().MemorySeconds : RTSP9Tactics::MemorySecondsDefault;
+	TArray<FRTSFogVisibleUnit> VisibleEnemies;
+	TArray<FRTSFogMemoryEntry> MemoryEntries;
+	GetFogVisibleEnemies(ERTSCombatFaction::Enemy, VisibleEnemies);
+	GetFogMemoryList(ERTSCombatFaction::Enemy, MemoryEntries);
+	RTSP9Tactics::FContext Context;
+	Context.ObjectiveCenter = CaptureConfig.Center;
+	Context.ObjectiveRadius = CaptureConfig.Radius;
+	Context.bHasObjective = FMath::IsFinite(CaptureConfig.Radius) && CaptureConfig.Radius > 0.0f && !CaptureConfig.Center.ContainsNaN();
+	Context.MemorySeconds = MemorySeconds;
+	RTSP9Tactics::BuildKnownContacts(VisibleEnemies, MemoryEntries, MemorySeconds, Context.Contacts);
+
+	TArray<RTSP9Tactics::FSquadSituation> Situations;
+	Situations.Reserve(EligibleKeys.Num());
+	TMap<FName, FVector> Centroids;
+	for (const FName GroupKey : EligibleKeys)
+	{
+		const FGroupAggregate& Aggregate = Aggregates.FindChecked(GroupKey);
+		const FVector Centroid = Aggregate.CentroidSum / static_cast<float>(Aggregate.InfantryAlive);
+		FP9SquadDispatchState& State = P9TacticsSquads.FindOrAdd(GroupKey);
+		if (State.GroupKey.IsNone())
+		{
+			State.GroupKey = GroupKey;
+			State.InitialAlive = Aggregate.InfantryAlive;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f discover squad=%s alive=%d role=undecided"), Now, *GroupKey.ToString(), Aggregate.InfantryAlive);
+		}
+		if (State.InitialAlive <= 0) { State.InitialAlive = Aggregate.InfantryAlive; }
+		if (Aggregate.InfantryAlive > State.InitialAlive) { State.InitialAlive = Aggregate.InfantryAlive; }
+		// Sparse player-vision evidence for logs only; never used by decision logic.
+		if (FogState.IsActive())
+		{
+			for (int32 Index = 0; Index < Units.Num(); ++Index)
+			{
+				const FUnit& Unit = Units[Index];
+				if (!Unit.bAlive || Unit.GroupKey != GroupKey || State.SeenByPlayerUnits.Contains(Unit.UnitKey))
+				{
+					continue;
+				}
+				if (ComputeUnitVisibleTo(ERTSCombatFaction::Friendly, Index))
+				{
+					State.SeenByPlayerUnits.Add(Unit.UnitKey);
+					UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f vision squad=%s unit=%s entered_player_view=1 seen=%d/%d"),
+						Now, *GroupKey.ToString(), *Unit.UnitKey.ToString(), State.SeenByPlayerUnits.Num(), Aggregate.InfantryAlive);
+				}
+			}
+		}
+		const FSquadState* Squad = FindSquad(GroupKey);
+		RTSP9Tactics::FSquadSituation Situation;
+		Situation.GroupKey = GroupKey;
+		Situation.Centroid = Centroid;
+		Situation.Alive = Aggregate.InfantryAlive;
+		Situation.InitialAlive = State.InitialAlive;
+		Situation.Suppression = Squad ? Squad->Suppression : 0.0f;
+		Situation.Morale = Squad ? Squad->Morale : 100.0f;
+		Situations.Add(Situation);
+		Centroids.Add(GroupKey, Centroid);
+	}
+
+	TMap<FName, bool> RetreatingNow;
+	for (TPair<FName, FP9SquadDispatchState>& Pair : P9TacticsSquads)
+	{
+		FP9SquadDispatchState& State = Pair.Value;
+		const FSquadState* StateSquad = FindSquad(Pair.Key);
+		const bool bRetreatNow = StateSquad && (StateSquad->bRetreating || Movement->IsRetreating(Pair.Key));
+		RetreatingNow.Add(Pair.Key, bRetreatNow);
+		if (bRetreatNow)
+		{
+			// Retreating squads drop their old occupancy claim immediately; recovery re-evaluates from scratch.
+			State.bClaimActive = false;
+			State.bNeedsReevaluation = true;
+		}
+		else if (State.bNeedsReevaluation)
+		{
+			State.bNeedsReevaluation = false;
+			State.bHasDecision = false;
+			State.bClaimActive = false;
+			State.ConsecutiveFailures = 0;
+			State.bRouteInvalid = false;
+		}
+	}
+	TArray<RTSP9Tactics::FClaim> SeedClaims;
+	for (const TPair<FName, FP9SquadDispatchState>& Pair : P9TacticsSquads)
+	{
+		const FP9SquadDispatchState& State = Pair.Value;
+		const FName Key = Pair.Key;
+		if (!State.bHasDecision || !State.bClaimActive || State.ForcedStandbyUntil > Now
+			|| static_cast<RTSP9Tactics::ERole>(State.Role) == RTSP9Tactics::ERole::Standby
+			|| RetreatingNow.FindRef(Key))
+		{
+			continue;
+		}
+		RTSP9Tactics::FClaim Claim;
+		Claim.GroupKey = Key;
+		Claim.Role = static_cast<RTSP9Tactics::ERole>(State.Role);
+		Claim.Destination = State.ClaimedDestination.IsNearlyZero() ? State.DesiredDestination : State.ClaimedDestination;
+		Claim.Centroid = Centroids.FindRef(Key);
+		if (Claim.Destination.ContainsNaN() || Claim.Destination.IsNearlyZero())
+		{
+			continue;
+		}
+		SeedClaims.Add(Claim);
+	}
+	TArray<RTSP9Tactics::FDecision> Decisions;
+	TArray<TArray<RTSP9Tactics::FCandidate>> CandidateLists;
+	RTSP9Tactics::PlanAssignments(Situations, Context, SeedClaims, Decisions, &CandidateLists);
+
+	for (int32 SituationIndex = 0; SituationIndex < Situations.Num(); ++SituationIndex)
+	{
+		const RTSP9Tactics::FSquadSituation& Situation = Situations[SituationIndex];
+		const RTSP9Tactics::FDecision& Decision = Decisions[SituationIndex];
+		const TArray<RTSP9Tactics::FCandidate>& Candidates = CandidateLists[SituationIndex];
+		const FName GroupKey = Situation.GroupKey;
+		FP9SquadDispatchState& State = P9TacticsSquads.FindChecked(GroupKey);
+		const FSquadState* Squad = FindSquad(GroupKey);
+		if (!Squad)
+		{
+			continue;
+		}
+		const bool bRetreating = Squad->bRetreating || Movement->IsRetreating(GroupKey);
+		if (bRetreating)
+		{
+			// Never interrupt or compete with an accepted retreat.
+			if (State.TrackedOrderSequence != 0)
+			{
+				State.TrackedOrderSequence = 0;
+				State.TrackedRole = 0;
+				State.NextActionTime = FMath::Max(State.NextActionTime, Now + 1.5f);
+			}
+			if (State.bHasDecision)
+			{
+				State.ClaimedDestination = State.DesiredDestination;
+			}
+			if (!State.bRetreatLogged)
+			{
+				State.bRetreatLogged = true;
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f hold squad=%s reason=retreating role=%s alive=%d"),
+					Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)), Situation.Alive);
+			}
+			continue;
+		}
+		if (State.bRetreatLogged)
+		{
+			State.bRetreatLogged = false;
+			State.NextActionTime = FMath::Max(State.NextActionTime, Now + 0.75f);
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f resume squad=%s reason=retreat_recovered role=%s"),
+				Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)));
+		}
+		if (State.ForcedStandbyUntil > 0.0f)
+		{
+			if (Now < State.ForcedStandbyUntil)
+			{
+				State.ClaimedDestination = Situation.Centroid;
+				continue;
+			}
+			State.ForcedStandbyUntil = 0.0f;
+			State.ConsecutiveFailures = 0;
+			State.bRouteInvalid = false;
+			State.bNeedsReevaluation = false;
+			State.bClaimActive = false;
+			State.bHasDecision = false;
+			State.NextActionTime = FMath::Max(State.NextActionTime, Now + 0.25f);
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f standby_expire squad=%s reason=reevaluate"), Now, *GroupKey.ToString());
+		}
+		RTSP9Tactics::PruneFailureRecords(State.DestinationFailures, Now);
+
+		float CurrentRoleScoreNow = 0.0f;
+		if (State.bHasDecision)
+		{
+			if (const RTSP9Tactics::FCandidate* CurrentCandidate = RTSP9Tactics::FindMatchingCandidate(Candidates, static_cast<RTSP9Tactics::ERole>(State.Role), State.DesiredDestination))
+			{
+				CurrentRoleScoreNow = CurrentCandidate->Score;
+			}
+		}
+		RTSP9Tactics::FCandidate Recommended;
+		Recommended.Role = Decision.Role;
+		Recommended.Score = Decision.Score;
+		Recommended.Desired = Decision.Desired;
+		Recommended.Side = Decision.Side;
+		Recommended.Reason = Decision.Reason;
+		RTSP9Tactics::FDebounceMemory DebounceMemory;
+		DebounceMemory.bHasDecision = State.bHasDecision;
+		DebounceMemory.Role = static_cast<RTSP9Tactics::ERole>(State.Role);
+		DebounceMemory.Desired = State.DesiredDestination;
+		DebounceMemory.CurrentScore = State.CurrentScore;
+		DebounceMemory.LastChangeTime = State.LastRoleChangeTime;
+		DebounceMemory.bCurrentRouteInvalid = State.bRouteInvalid;
+		const RTSP9Tactics::FDebounceParams DebounceParams;
+		RTSP9Tactics::ERole ChosenRole = RTSP9Tactics::ERole::Standby;
+		FVector ChosenDesired = FVector::ZeroVector;
+		float ChosenScore = 0.0f;
+		const RTSP9Tactics::ESwitchResult SwitchResult = RTSP9Tactics::ApplyDecisionDebounce(DebounceMemory, Recommended,
+			CurrentRoleScoreNow, Now, DebounceParams, ChosenRole, ChosenDesired, ChosenScore);
+		const bool bMissionChanged = SwitchResult == RTSP9Tactics::ESwitchResult::Initial || SwitchResult == RTSP9Tactics::ESwitchResult::Switch;
+		if (bMissionChanged)
+		{
+			const bool bHadDecision = State.bHasDecision;
+			const uint8 OldRole = State.Role;
+			State.bHasDecision = true;
+			State.Role = static_cast<uint8>(ChosenRole);
+			State.FlankSide = Decision.Side;
+			State.DecisionReason = Decision.Reason;
+			State.DesiredDestination = ChosenDesired;
+			State.ClaimedDestination = ChosenDesired;
+			State.CurrentScore = ChosenScore;
+			State.LastDecisionTime = Now;
+			State.LastRoleChangeTime = Now;
+			State.bArrivedAtMission = false;
+			State.bRouteInvalid = false;
+			State.bClaimActive = true;
+			State.bTrackedIntermediate = false;
+			if (bHadDecision) { ++State.ReassignCount; }
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f %s squad=%s role=%s side=%d score=%.1f prevRole=%s reassign=%d dest=(%.0f,%.0f) contacts=%d reason=%s candidates=[%s]"),
+				Now, SwitchResult == RTSP9Tactics::ESwitchResult::Initial ? TEXT("decide") : TEXT("reassign"), *GroupKey.ToString(),
+				RTSP9Tactics::RoleName(ChosenRole), Decision.Side, ChosenScore,
+				bHadDecision ? RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(OldRole)) : TEXT("none"), State.ReassignCount,
+				ChosenDesired.X, ChosenDesired.Y, Context.Contacts.Num(), *Decision.Reason.ToString(), *RTSP9Tactics::CandidateScoresText(Candidates));
+		}
+		else
+		{
+			State.CurrentScore = ChosenScore;
+		}
+
+		FRTSSquadOrder ActiveOrder;
+		const bool bHasActive = Movement->GetActiveOrder(GroupKey, ActiveOrder);
+		const bool bOwnOrderActive = bHasActive && State.TrackedOrderSequence != 0 && ActiveOrder.Sequence == State.TrackedOrderSequence;
+		if (State.TrackedOrderSequence != 0 && !bOwnOrderActive)
+		{
+			// Tracked order left the active slot: read the real movement result instead of assuming success.
+			ERTSSquadOrderResult Result = ERTSSquadOrderResult::Stopped;
+			bool bFoundResult = false;
+			const TArray<FRTSSquadFeedback>& Feedback = Movement->GetRecentFeedback();
+			for (int32 Index = Feedback.Num() - 1; Index >= 0; --Index)
+			{
+				const FRTSSquadFeedback& Entry = Feedback[Index];
+				if (Entry.Group == GroupKey && Entry.Sequence == State.TrackedOrderSequence
+					&& Entry.Result != ERTSSquadOrderResult::Accepted && Entry.Result != ERTSSquadOrderResult::Queued)
+				{
+					Result = Entry.Result;
+					bFoundResult = true;
+					break;
+				}
+			}
+			if (!bFoundResult)
+			{
+				Result = bHasActive ? ERTSSquadOrderResult::Replaced : ERTSSquadOrderResult::Stopped;
+			}
+			const uint64 FinishedSeq = State.TrackedOrderSequence;
+			const uint8 FinishedRole = State.TrackedRole;
+			const FVector FinishedDesired = State.TrackedDesired;
+			const bool bFinishedIntermediate = State.bTrackedIntermediate;
+			State.TrackedOrderSequence = 0;
+			State.TrackedRole = 0;
+			State.bTrackedIntermediate = false;
+			const FVector TrackedDestination = State.TrackedDestination;
+			const float DistToDestination = static_cast<float>(FVector::Dist2D(Situation.Centroid, TrackedDestination));
+			const bool bFinishedMatchesMission = !bFinishedIntermediate && FinishedRole == State.Role
+				&& FVector::Dist2D(FinishedDesired, State.DesiredDestination) <= RTSP9Tactics::DestinationToleranceCm;
+			const bool bRealArrival = RTSP9Tactics::IsMissionArrival(Result == ERTSSquadOrderResult::Arrived,
+				Situation.Centroid, TrackedDestination, RTSP9Tactics::ArrivalRadiusCm, bFinishedIntermediate);
+			const bool bPositionAtDestination = Result == ERTSSquadOrderResult::Arrived
+				&& RTSP9Tactics::IsPositionArrived(Situation.Centroid, TrackedDestination, RTSP9Tactics::ArrivalRadiusCm);
+			if (bPositionAtDestination && bFinishedIntermediate)
+			{
+				// Reached an intermediate waypoint: not the mission destination; continue the next leg.
+				State.bArrivedAtMission = false;
+				State.NextActionTime = FMath::Max(State.NextActionTime, Now + 0.5f);
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f waypoint squad=%s role=%s seq=%llu centroid=(%.0f,%.0f) dest=(%.0f,%.0f) dist=%.0f arrival=0"),
+					Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)), static_cast<unsigned long long>(FinishedSeq),
+					Situation.Centroid.X, Situation.Centroid.Y, TrackedDestination.X, TrackedDestination.Y, DistToDestination);
+				continue;
+			}
+			if (bRealArrival)
+			{
+				State.bArrivedAtMission = bFinishedMatchesMission;
+				State.ClaimedDestination = TrackedDestination;
+				State.bClaimActive = true;
+				State.bRouteInvalid = false;
+				State.ConsecutiveFailures = 0;
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f arrive squad=%s role=%s seq=%llu centroid=(%.0f,%.0f) dest=(%.0f,%.0f) dist=%.0f posOk=1 alive=%d"),
+					Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)), static_cast<unsigned long long>(FinishedSeq),
+					Situation.Centroid.X, Situation.Centroid.Y, TrackedDestination.X, TrackedDestination.Y, DistToDestination, Situation.Alive);
+				if (bFinishedMatchesMission)
+				{
+					State.NextActionTime = FMath::Max(State.NextActionTime, Now + 0.75f);
+					continue;
+				}
+			}
+			else
+			{
+				++State.FailCount;
+				State.bArrivedAtMission = false;
+				RecordDestinationFailure(State, GroupKey, TrackedDestination, bFinishedIntermediate ? TEXT("waypoint_failed") : TEXT("order_end"));
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f order_end squad=%s role=%s seq=%llu result=%s posOk=0 dist=%.0f fails=%d retry=%.1f"),
+					Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(static_cast<RTSP9Tactics::ERole>(State.Role)), static_cast<unsigned long long>(FinishedSeq),
+					SquadOrderResultName(Result), DistToDestination, State.FailCount, FMath::Max(0.0f, State.NextActionTime - Now));
+				continue;
+			}
+		}
+
+		const RTSP9Tactics::ERole CurrentRole = static_cast<RTSP9Tactics::ERole>(State.Role);
+		if (CurrentRole == RTSP9Tactics::ERole::Standby)
+		{
+			if (bOwnOrderActive)
+			{
+				FRTSSquadOrder StopOrder;
+				StopOrder.Type = ERTSSquadOrderType::Stop;
+				StopOrder.Source = ERTSSquadOrderSource::AI;
+				StopOrder.bInterruptible = true;
+				StopOrder.bQueue = false;
+				const FRTSSquadFeedback Fb = Movement->SubmitOrder(GroupKey, StopOrder);
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f stop squad=%s role=standby seq=%llu result=%s reason=standby"),
+					Now, *GroupKey.ToString(), static_cast<unsigned long long>(State.TrackedOrderSequence), SquadOrderResultName(Fb.Result));
+				State.TrackedOrderSequence = 0;
+				State.TrackedRole = 0;
+				State.NextActionTime = Now + 0.75f;
+			}
+			else if (bHasActive && State.LastForeignOrderSequence != ActiveOrder.Sequence)
+			{
+				State.LastForeignOrderSequence = ActiveOrder.Sequence;
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f hold squad=%s reason=other_order seq=%llu type=%d"),
+					Now, *GroupKey.ToString(), static_cast<unsigned long long>(ActiveOrder.Sequence), int32(ActiveOrder.Type));
+			}
+			State.ClaimedDestination = Situation.Centroid;
+			State.bClaimActive = false;
+			State.bTrackedIntermediate = false;
+			continue;
+		}
+
+		if (bHasActive && !bOwnOrderActive)
+		{
+			// Another controller owns an active order: never interrupt it.
+			if (State.LastForeignOrderSequence != ActiveOrder.Sequence)
+			{
+				State.LastForeignOrderSequence = ActiveOrder.Sequence;
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f hold squad=%s reason=other_order seq=%llu type=%d"),
+					Now, *GroupKey.ToString(), static_cast<unsigned long long>(ActiveOrder.Sequence), int32(ActiveOrder.Type));
+			}
+			continue;
+		}
+		const bool bActiveMatchesMission = bOwnOrderActive && State.TrackedRole == State.Role
+			&& FVector::Dist2D(State.TrackedDesired, State.DesiredDestination) <= RTSP9Tactics::DestinationToleranceCm;
+		if (bActiveMatchesMission)
+		{
+			if (Now >= State.NextProgressLogTime
+				|| FVector::Dist2D(Situation.Centroid, State.LastProgressCentroid) >= RTSP9Tactics::ProgressLogDistanceCm)
+			{
+				State.NextProgressLogTime = Now + RTSP9Tactics::ProgressLogIntervalSeconds;
+				State.LastProgressCentroid = Situation.Centroid;
+				UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f progress squad=%s role=%s seq=%llu centroid=(%.0f,%.0f) dist=%.0f alive=%d"),
+					Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(CurrentRole), static_cast<unsigned long long>(State.TrackedOrderSequence),
+					Situation.Centroid.X, Situation.Centroid.Y, FVector::Dist2D(Situation.Centroid, State.TrackedDestination), Situation.Alive);
+			}
+			continue;
+		}
+		if (!bHasActive && State.bArrivedAtMission && !bMissionChanged)
+		{
+			continue;
+		}
+		if (Now < State.NextActionTime)
+		{
+			continue;
+		}
+		const FVector Desired = State.DesiredDestination;
+		TArray<FVector> AvoidLocations;
+		for (const TPair<FName, FP9SquadDispatchState>& Pair : P9TacticsSquads)
+		{
+			if (Pair.Key == GroupKey || !Pair.Value.bHasDecision || !Pair.Value.bClaimActive
+				|| Pair.Value.ForcedStandbyUntil > Now || RetreatingNow.FindRef(Pair.Key))
+			{
+				continue;
+			}
+			if (!Pair.Value.ClaimedDestination.IsNearlyZero())
+			{
+				AvoidLocations.Add(Pair.Value.ClaimedDestination);
+			}
+		}
+		for (const RTSP9Tactics::FSquadSituation& Other : Situations)
+		{
+			if (Other.GroupKey != GroupKey)
+			{
+				AvoidLocations.Add(Other.Centroid);
+			}
+		}
+		if (PathCheckBudgetRemaining <= 0)
+		{
+			State.NextActionTime = FMath::Max(State.NextActionTime, Now + 0.35f);
+			continue;
+		}
+		FVector Destination = FVector::ZeroVector;
+		bool bIntermediateDestination = false;
+		int32 PathChecksUsed = 0;
+		const int32 SquadBudget = FMath::Min(PathCheckBudgetRemaining, RTSP9Tactics::PathCheckBudgetPerSquad);
+		const bool bFoundDestination = FindP9MoveDestination(GroupKey, Desired, Situation.Centroid, Situation.Alive,
+			AvoidLocations, 600.0f, State.DestinationFailures, RTSP9Tactics::FailureExclusionRadiusCm,
+			SquadBudget, Destination, bIntermediateDestination, PathChecksUsed);
+		PathCheckBudgetRemaining = FMath::Max(0, PathCheckBudgetRemaining - PathChecksUsed);
+		if (!bFoundDestination)
+		{
+			RecordDestinationFailure(State, GroupKey, Desired, TEXT("no_destination"));
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f no_destination squad=%s role=%s desired=(%.0f,%.0f) reason=%s checks=%d fails=%d retry=%.1f"),
+				Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(CurrentRole), Desired.X, Desired.Y, *State.DecisionReason.ToString(),
+				PathChecksUsed, State.ConsecutiveFailures, FMath::Max(0.0f, State.NextActionTime - Now));
+			continue;
+		}
+		FRTSSquadOrder Order;
+		// AttackMove reuses original movement/facing/combat and pauses for engagements instead of breaking them.
+		Order.Type = ERTSSquadOrderType::AttackMove;
+		Order.Source = ERTSSquadOrderSource::AI;
+		Order.Destination = Destination;
+		Order.Formation = ERTSFormation::Loose;
+		Order.Speed = 520.0f;
+		Order.TimeoutSeconds = 12.0f;
+		Order.bInterruptible = true;
+		Order.bQueue = false;
+		const FRTSSquadFeedback Fb = Movement->SubmitOrder(GroupKey, Order);
+		if (Fb.Result == ERTSSquadOrderResult::Accepted)
+		{
+			State.TrackedOrderSequence = Fb.Sequence;
+			State.TrackedRole = State.Role;
+			State.TrackedDestination = Destination;
+			State.TrackedDesired = Desired;
+			State.bTrackedIntermediate = bIntermediateDestination;
+			State.ClaimedDestination = Destination;
+			State.bClaimActive = true;
+			State.bRouteInvalid = false;
+			State.LastProgressCentroid = Situation.Centroid;
+			State.NextProgressLogTime = Now + RTSP9Tactics::ProgressLogIntervalSeconds;
+			State.NextActionTime = Now + 1.2f;
+			State.LastRejectResult = 255;
+			State.bArrivedAtMission = false;
+			++State.AcceptCount;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f accept squad=%s role=%s side=%d seq=%llu dest=(%.0f,%.0f) desired=(%.0f,%.0f) dist=%.0f waypoint=%d checks=%d reason=%s arrival=0"),
+				Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(CurrentRole), State.FlankSide, static_cast<unsigned long long>(Fb.Sequence),
+				Destination.X, Destination.Y, Desired.X, Desired.Y, FVector::Dist2D(Situation.Centroid, Destination),
+				bIntermediateDestination ? 1 : 0, PathChecksUsed, *State.DecisionReason.ToString());
+			continue;
+		}
+		const uint8 ResultByte = static_cast<uint8>(Fb.Result);
+		if (State.LastRejectResult != ResultByte)
+		{
+			State.LastRejectResult = ResultByte;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Tactics] t=%.2f reject squad=%s role=%s result=%s dest=(%.0f,%.0f) reason=%s"),
+				Now, *GroupKey.ToString(), RTSP9Tactics::RoleName(CurrentRole), SquadOrderResultName(Fb.Result), Destination.X, Destination.Y, *State.DecisionReason.ToString());
+		}
+		const bool bHardReject = Fb.Result == ERTSSquadOrderResult::NoPath || Fb.Result == ERTSSquadOrderResult::NoSpace
+			|| Fb.Result == ERTSSquadOrderResult::InvalidTarget || Fb.Result == ERTSSquadOrderResult::InvalidParameters
+			|| Fb.Result == ERTSSquadOrderResult::UnknownGroup || Fb.Result == ERTSSquadOrderResult::NoMembers
+			|| Fb.Result == ERTSSquadOrderResult::Unsupported;
+		if (bHardReject)
+		{
+			RecordDestinationFailure(State, GroupKey, Destination, TEXT("reject"));
+		}
+		else
+		{
+			State.NextActionTime = Now + 1.25f;
+		}
+	}
+}
+
+bool URTSCombatSimulation::IsP9CoordEnabled() const
+{
+	return CVarRTSP9Coord.GetValueOnGameThread() != 0;
+}
+
+void URTSCombatSimulation::ResetP9State()
+{
+	P9 = FP9CoordState();
+	P9TacticsSquads.Reset();
+	P9TacticsDecisionAccumulator = 0.0f;
+}
+
+void URTSCombatSimulation::P9ClearAppliedSelection()
+{
+	for (FUnit& Unit : Units)
+	{
+		if (!Unit.bP9SelectedTarget)
+		{
+			continue;
+		}
+		if (Units.IsValidIndex(Unit.TargetIndex) && !P9.AppliedTargetKey.IsNone()
+			&& Units[Unit.TargetIndex].UnitKey == P9.AppliedTargetKey)
+		{
+			// Fall back to original AI fire control: drop only the stale P9-coordinated target.
+			Unit.TargetIndex = INDEX_NONE;
+		}
+		Unit.bP9SelectedTarget = false;
+	}
+	P9.AppliedShooterIndex = INDEX_NONE;
+	P9.AppliedTargetKey = NAME_None;
+}
+
+void URTSCombatSimulation::P9Release(FName Reason, bool bLog)
+{
+	if (!P9.bRequestActive && !P9.bAccepted && P9.RequestedTargetKey.IsNone() && P9.AcceptedTargetKey.IsNone()
+		&& P9.AppliedShooterIndex == INDEX_NONE && P9.AppliedTargetKey.IsNone())
+	{
+		return;
+	}
+	const FName OldRequested = P9.RequestedTargetKey;
+	const FName OldAccepted = P9.AcceptedTargetKey;
+	const bool bHadRequest = P9.bRequestActive;
+	const bool bHadAccepted = P9.bAccepted;
+	P9ClearAppliedSelection();
+	P9.bRequestActive = false;
+	P9.bAccepted = false;
+	P9.RequestedTargetKey = NAME_None;
+	P9.AcceptedTargetKey = NAME_None;
+	P9.AcceptedSinceTime = -1.0f;
+	P9.LastReleaseReason = Reason;
+	P9.LastReleaseTime = ElapsedSeconds;
+	++P9.ReleaseCount;
+	if (bLog)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f release target=%s accepted=%s reason=%s hadRequest=%d hadAccept=%d"),
+			ElapsedSeconds, *OldRequested.ToString(), *OldAccepted.ToString(), *Reason.ToString(), bHadRequest ? 1 : 0, bHadAccepted ? 1 : 0);
+	}
+}
+
+bool URTSCombatSimulation::IsP9TargetVisibleToActiveG2(int32 TargetIdx) const
+{
+	if (!Units.IsValidIndex(TargetIdx))
+	{
+		return false;
+	}
+	const FUnit& Target = Units[TargetIdx];
+	if (!Target.bAlive || Target.Faction == ERTSCombatFaction::Enemy)
+	{
+		return false;
+	}
+	if (IsSquadRetreating(EnemyAIGroupId) || CountAliveInfantryInGroup(EnemyAIGroupId) <= 0)
+	{
+		return false;
+	}
+	// Faction visibility gate precedes any coordinate/LOS read of the target.
+	if (FogState.IsActive() && !ComputeUnitVisibleTo(ERTSCombatFaction::Enemy, TargetIdx))
+	{
+		return false;
+	}
+	const FVector TargetLoc = Target.Actor.IsValid() ? Target.Actor->GetActorLocation() : Target.LastLocation;
+	const float LocalSightRange = FogState.IsActive() ? FogState.GetConfig().VisionRange : CombatRange;
+	for (int32 Index = 0; Index < Units.Num(); ++Index)
+	{
+		const FUnit& Soldier = Units[Index];
+		if (!Soldier.bAlive || Soldier.GroupKey != EnemyAIGroupId || Soldier.Faction != ERTSCombatFaction::Enemy
+			|| IsArmoredVehicleUnit(Soldier))
+		{
+			continue;
+		}
+		const FVector SoldierLoc = Soldier.Actor.IsValid() ? Soldier.Actor->GetActorLocation() : Soldier.LastLocation;
+		if (FVector::Dist(SoldierLoc, TargetLoc) <= LocalSightRange && HasLineOfSightBetween(Index, TargetIdx))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool URTSCombatSimulation::EvaluateP9TargetForG7(FName TargetKey, int32* OutShooterIndex, uint8* OutEligibility, float* OutDistance) const
+{
+	if (OutShooterIndex) { *OutShooterIndex = INDEX_NONE; }
+	if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::NoShooter); }
+	if (OutDistance) { *OutDistance = 0.0f; }
+	if (!IsP9CoordEnabled())
+	{
+		if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::Disabled); }
+		return false;
+	}
+	const int32 TargetIdx = FindUnitIndexByKey(TargetKey);
+	if (!Units.IsValidIndex(TargetIdx))
+	{
+		if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::NoTarget); }
+		return false;
+	}
+	const FUnit& Target = Units[TargetIdx];
+	if (!Target.bAlive)
+	{
+		if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::TargetDead); }
+		return false;
+	}
+	if (Target.Faction == ERTSCombatFaction::Enemy)
+	{
+		if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::SameFaction); }
+		return false;
+	}
+	// Require at least one active G2 soldier with local sight range + real LOS (after the fog faction gate).
+	if (!IsP9TargetVisibleToActiveG2(TargetIdx))
+	{
+		if (OutEligibility) { *OutEligibility = static_cast<uint8>(RTSP9::EEligibility::NotVisible); }
+		return false;
+	}
+	int32 BestFailRank = 99;
+	RTSP9::EEligibility BestFail = RTSP9::EEligibility::NoShooter;
+	float BestFailDist = 0.0f;
+	bool bAnyTrustedAlive = false;
+	for (int32 Index = 0; Index < Units.Num(); ++Index)
+	{
+		const FUnit& Shooter = Units[Index];
+		if (Shooter.GroupKey != CombatGroupG7Id || Shooter.Faction != ERTSCombatFaction::Enemy || !IsArmoredVehicleUnit(Shooter))
+		{
+			continue;
+		}
+		if (!Shooter.bAlive)
+		{
+			continue;
+		}
+		bAnyTrustedAlive = true;
+		const bool bWithdrawing = IsSquadRetreating(Shooter.GroupKey);
+		// Fog visibility is gated before any target geometry is read (hidden units are never measured).
+		const bool bFogVisible = FogState.IsActive() ? ComputeUnitVisibleTo(Shooter.Faction, TargetIdx) : true;
+		RTSP9::FSupportCheckInput In;
+		In.bEnabled = true;
+		In.bShooterAlive = Shooter.bAlive;
+		In.bShooterWithdrawing = bWithdrawing;
+		In.bTargetIndexValid = true;
+		In.bTargetAlive = Target.bAlive;
+		In.bOpposingFaction = Target.Faction != Shooter.Faction;
+		In.bFogVisible = bFogVisible;
+		In.bG2LocalSight = true;
+		In.Range = CombatRange;
+		if (In.bShooterAlive && !In.bShooterWithdrawing && In.bOpposingFaction && In.bFogVisible && In.bTargetAlive)
+		{
+			const FVector ShooterLoc = Shooter.Actor.IsValid() ? Shooter.Actor->GetActorLocation() : Shooter.LastLocation;
+			const FVector TargetLoc = Target.Actor.IsValid() ? Target.Actor->GetActorLocation() : Target.LastLocation;
+			In.Distance = static_cast<float>(FVector::Dist(ShooterLoc, TargetLoc));
+			In.bLineOfSight = HasLineOfSightBetween(Index, TargetIdx);
+		}
+		const RTSP9::EEligibility Elig = RTSP9::EvaluateSupport(In);
+		if (Elig == RTSP9::EEligibility::Ok)
+		{
+			if (OutShooterIndex) { *OutShooterIndex = Index; }
+			if (OutEligibility) { *OutEligibility = static_cast<uint8>(Elig); }
+			if (OutDistance) { *OutDistance = In.Distance; }
+			return true;
+		}
+		int32 Rank = 5;
+		switch (Elig)
+		{
+		case RTSP9::EEligibility::NotVisible: Rank = 1; break;
+		case RTSP9::EEligibility::OutOfRange: Rank = 2; break;
+		case RTSP9::EEligibility::NoLineOfSight: Rank = 3; break;
+		case RTSP9::EEligibility::ShooterRetreating: Rank = 4; break;
+		default: Rank = 5; break;
+		}
+		if (Rank < BestFailRank)
+		{
+			BestFailRank = Rank;
+			BestFail = Elig;
+			BestFailDist = In.Distance;
+		}
+	}
+	if (!bAnyTrustedAlive) { BestFail = RTSP9::EEligibility::NoShooter; }
+	if (OutEligibility) { *OutEligibility = static_cast<uint8>(BestFail); }
+	if (OutDistance) { *OutDistance = BestFailDist; }
+	return false;
+}
+
+void URTSCombatSimulation::UpdateP9G2Publish(float Now, const FEnemyAIState& AI, const FVector& Centroid, bool bAllowAcquire)
+{
+	P9.LastPublishTime = Now;
+	const bool bHasState = P9.bRequestActive || P9.bAccepted || P9.AppliedShooterIndex != INDEX_NONE;
+	if (!IsP9CoordEnabled())
+	{
+		if (bHasState) { ++P9.OtherReleases; P9Release(TEXT("coord_disabled"), true); }
+		return;
+	}
+	if (!bScenarioStarted || Outcome != ERTSCombatOutcome::Ongoing)
+	{
+		if (bHasState) { ++P9.OtherReleases; P9Release(TEXT("terminal"), true); }
+		return;
+	}
+	if (IsCampaignBriefingFrozen())
+	{
+		if (bHasState) { ++P9.OtherReleases; P9Release(TEXT("briefing_freeze"), true); }
+		return;
+	}
+	const UWorld* World = GetWorld();
+	if (World && World->IsPaused())
+	{
+		if (bHasState) { ++P9.OtherReleases; P9Release(TEXT("pause_freeze"), true); }
+		return;
+	}
+	if (bBufferActive || !bAllowAcquire)
+	{
+		if (bHasState) { ++P9.OtherReleases; P9Release(TEXT("buffer_freeze"), true); }
+		return;
+	}
+	const FName GroupKey = EnemyAIGroupId;
+	if (IsSquadRetreating(GroupKey) || CountAliveInfantryInGroup(GroupKey) <= 0)
+	{
+		if (P9.bRequestActive || P9.bAccepted) { ++P9.G2RetreatReleases; P9Release(TEXT("g2_retreat"), true); }
+		return;
+	}
+	int32 TrustedAlive = 0;
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.GroupKey == CombatGroupG7Id && Unit.Faction == ERTSCombatFaction::Enemy && IsArmoredVehicleUnit(Unit) && Unit.bAlive)
+		{
+			++TrustedAlive;
+		}
+	}
+	if (TrustedAlive <= 0)
+	{
+		if (P9.bRequestActive || P9.bAccepted) { ++P9.VehicleLostReleases; P9Release(TEXT("vehicle_lost"), true); }
+		return;
+	}
+	// Only naturally visible contacts are enumerated: the fog API's visible-enemy list (never hidden units).
+	TArray<FRTSFogVisibleUnit> VisibleEnemies;
+	if (FogState.IsActive())
+	{
+		GetFogVisibleEnemies(ERTSCombatFaction::Enemy, VisibleEnemies);
+	}
+	else
+	{
+		for (int32 Other = 0; Other < Units.Num(); ++Other)
+		{
+			const FUnit& OtherUnit = Units[Other];
+			if (!OtherUnit.bAlive || OtherUnit.Faction != ERTSCombatFaction::Friendly)
+			{
+				continue;
+			}
+			for (int32 SelfIdx = 0; SelfIdx < Units.Num(); ++SelfIdx)
+			{
+				const FUnit& Self = Units[SelfIdx];
+				if (!Self.bAlive || Self.GroupKey != GroupKey)
+				{
+					continue;
+				}
+				const FVector SelfLoc = Self.Actor.IsValid() ? Self.Actor->GetActorLocation() : Self.LastLocation;
+				const FVector OtherLoc = OtherUnit.Actor.IsValid() ? OtherUnit.Actor->GetActorLocation() : OtherUnit.LastLocation;
+				if (FVector::Dist(SelfLoc, OtherLoc) <= CombatRange && HasLineOfSightBetween(SelfIdx, Other))
+				{
+					FRTSFogVisibleUnit Entry;
+					Entry.UnitKey = OtherUnit.UnitKey;
+					Entry.GroupKey = OtherUnit.GroupKey;
+					Entry.Location = OtherLoc;
+					Entry.Distance = static_cast<float>(FVector::Dist(SelfLoc, OtherLoc));
+					VisibleEnemies.Add(Entry);
+					break;
+				}
+			}
+		}
+	}
+	auto CountersForEligibility = [this](RTSP9::EEligibility Elig)
+	{
+		switch (Elig)
+		{
+		case RTSP9::EEligibility::NotVisible: ++P9.FogRejects; break;
+		case RTSP9::EEligibility::OutOfRange: ++P9.OutOfRangeRejects; break;
+		case RTSP9::EEligibility::NoLineOfSight: ++P9.NoLosRejects; break;
+		case RTSP9::EEligibility::NoShooter:
+		case RTSP9::EEligibility::ShooterRetreating: ++P9.VehicleLostReleases; break;
+		case RTSP9::EEligibility::NoTarget:
+		case RTSP9::EEligibility::TargetDead: ++P9.TargetLostReleases; break;
+		default: ++P9.InvalidRejects; break;
+		}
+	};
+	const FName FocusKey = (AI.bHasTargetMemory && !AI.TargetKey.IsNone()) ? AI.TargetKey : NAME_None;
+	const bool bFocusListed = !FocusKey.IsNone() && VisibleEnemies.ContainsByPredicate([FocusKey](const FRTSFogVisibleUnit& Entry) { return Entry.UnitKey == FocusKey; });
+	if (!bFocusListed)
+	{
+		// G2 has no current visible focus: release immediately and fall back to original AI.
+		if (P9.bRequestActive || P9.bAccepted) { ++P9.TargetLostReleases; P9Release(TEXT("target_lost"), true); }
+		return;
+	}
+	FName ChosenKey = NAME_None;
+	FName ChosenReason = NAME_None;
+	if (EvaluateP9TargetForG7(FocusKey, nullptr, nullptr, nullptr))
+	{
+		ChosenKey = FocusKey;
+		ChosenReason = FName(TEXT("g2_focus"));
+	}
+	else
+	{
+		// Focus exists for G2 but a trusted G7 vehicle cannot support it: use the nearest both-visible threat that G7 can support.
+		double BestDist = TNumericLimits<double>::Max();
+		for (const FRTSFogVisibleUnit& Entry : VisibleEnemies)
+		{
+			if (!EvaluateP9TargetForG7(Entry.UnitKey, nullptr, nullptr, nullptr))
+			{
+				continue;
+			}
+			const double Dist = FVector::Dist2D(Centroid, Entry.Location);
+			if (Dist < BestDist || (Dist == BestDist && (ChosenKey.IsNone() || Entry.UnitKey.ToString() < ChosenKey.ToString())))
+			{
+				BestDist = Dist;
+				ChosenKey = Entry.UnitKey;
+				ChosenReason = FName(TEXT("both_visible_threat"));
+			}
+		}
+		if (ChosenKey.IsNone())
+		{
+			uint8 EligByte = 0;
+			EvaluateP9TargetForG7(FocusKey, nullptr, &EligByte, nullptr);
+			const RTSP9::EEligibility Elig = static_cast<RTSP9::EEligibility>(EligByte);
+			if (P9.bRequestActive || P9.bAccepted)
+			{
+				CountersForEligibility(Elig);
+				P9Release(RTSP9::ReasonFromEligibility(Elig), true);
+			}
+			return;
+		}
+	}
+	if (P9.bRequestActive && P9.RequestedTargetKey == ChosenKey)
+	{
+		// Same target still published: dedupe, never re-issue a repeated request or give repeated orders.
+		++P9.RepeatSuppressedCount;
+		return;
+	}
+	const FName PrevRequest = P9.RequestedTargetKey;
+	const bool bHadActiveRequest = P9.bRequestActive;
+	P9.bRequestActive = true;
+	P9.RequestedTargetKey = ChosenKey;
+	P9.RequestedReason = ChosenReason;
+	P9.LastRequestTime = Now;
+	++P9.RequestCount;
+	++P9.RequestSerial;
+	UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f request source=%s target=%s reason=%s prev=%s g2Focus=%s g2Soldiers=%d"),
+		Now, *GroupKey.ToString(), *ChosenKey.ToString(), *ChosenReason.ToString(), bHadActiveRequest ? *PrevRequest.ToString() : TEXT("none"),
+		*FocusKey.ToString(), CountAliveInfantryInGroup(GroupKey));
+}
+
+void URTSCombatSimulation::UpdateP9Acceptance(bool bAllowAcquire)
+{
+	const bool bAnyState = P9.bRequestActive || P9.bAccepted || P9.AppliedShooterIndex != INDEX_NONE;
+	if (!IsP9CoordEnabled())
+	{
+		if (bAnyState) { ++P9.OtherReleases; P9Release(TEXT("coord_disabled"), true); }
+		return;
+	}
+	if (!bScenarioStarted || Outcome != ERTSCombatOutcome::Ongoing)
+	{
+		if (bAnyState) { ++P9.OtherReleases; P9Release(TEXT("terminal"), true); }
+		return;
+	}
+	if (IsCampaignBriefingFrozen())
+	{
+		if (bAnyState) { ++P9.OtherReleases; P9Release(TEXT("briefing_freeze"), true); }
+		return;
+	}
+	if (!bAllowAcquire)
+	{
+		if (bAnyState) { ++P9.OtherReleases; P9Release(TEXT("buffer_freeze"), true); }
+		return;
+	}
+	if (IsSquadRetreating(EnemyAIGroupId) || CountAliveInfantryInGroup(EnemyAIGroupId) <= 0)
+	{
+		if (bAnyState) { ++P9.G2RetreatReleases; P9Release(IsSquadRetreating(EnemyAIGroupId) ? FName(TEXT("g2_retreat")) : FName(TEXT("g2_gone")), true); }
+		return;
+	}
+	const FEnemyAIState* G2AuthAI = EnemyAIStates.Find(EnemyAIGroupId);
+	if (!G2AuthAI || !G2AuthAI->bHasTargetMemory || G2AuthAI->TargetKey.IsNone())
+	{
+		if (bAnyState) { ++P9.G2NoAuthReleases; P9Release(TEXT("g2_no_auth"), true); }
+		return;
+	}
+	int32 TrustedAlive = 0;
+	bool bTrustedRetreating = false;
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.GroupKey == CombatGroupG7Id && Unit.Faction == ERTSCombatFaction::Enemy && IsArmoredVehicleUnit(Unit) && Unit.bAlive)
+		{
+			++TrustedAlive;
+			if (IsSquadRetreating(Unit.GroupKey)) { bTrustedRetreating = true; }
+		}
+	}
+	if (TrustedAlive <= 0)
+	{
+		if (bAnyState) { ++P9.VehicleLostReleases; P9Release(TEXT("vehicle_lost"), true); }
+		return;
+	}
+	if (bTrustedRetreating)
+	{
+		if (bAnyState) { ++P9.VehicleLostReleases; P9Release(TEXT("vehicle_retreat"), true); }
+		return;
+	}
+	if (!P9.bRequestActive || P9.RequestedTargetKey.IsNone())
+	{
+		if (P9.bAccepted) { ++P9.TargetLostReleases; P9Release(TEXT("target_lost"), true); }
+		return;
+	}
+	int32 ShooterIdx = INDEX_NONE;
+	uint8 EligByte = 0;
+	float Dist = 0.0f;
+	if (!EvaluateP9TargetForG7(P9.RequestedTargetKey, &ShooterIdx, &EligByte, &Dist))
+	{
+		const RTSP9::EEligibility Elig = static_cast<RTSP9::EEligibility>(EligByte);
+		switch (Elig)
+		{
+		case RTSP9::EEligibility::NotVisible: ++P9.FogRejects; break;
+		case RTSP9::EEligibility::OutOfRange: ++P9.OutOfRangeRejects; break;
+		case RTSP9::EEligibility::NoLineOfSight: ++P9.NoLosRejects; break;
+		case RTSP9::EEligibility::NoShooter:
+		case RTSP9::EEligibility::ShooterRetreating: ++P9.VehicleLostReleases; break;
+		case RTSP9::EEligibility::NoTarget:
+		case RTSP9::EEligibility::TargetDead: ++P9.TargetLostReleases; break;
+		default: ++P9.InvalidRejects; break;
+		}
+		P9Release(RTSP9::ReasonFromEligibility(Elig), true);
+		return;
+	}
+	if (!Units.IsValidIndex(ShooterIdx))
+	{
+		if (bAnyState) { ++P9.VehicleLostReleases; P9Release(TEXT("vehicle_lost"), true); }
+		return;
+	}
+	// If a previously accepted target is no longer locally legal (while G2 already requested another), drop the old one first.
+	if (P9.bAccepted && P9.AcceptedTargetKey != P9.RequestedTargetKey)
+	{
+		uint8 OldEligByte = 0;
+		if (!EvaluateP9TargetForG7(P9.AcceptedTargetKey, nullptr, &OldEligByte, nullptr))
+		{
+			const FName OldKey = P9.AcceptedTargetKey;
+			const FName OldReason = RTSP9::ReasonFromEligibility(static_cast<RTSP9::EEligibility>(OldEligByte));
+			P9ClearAppliedSelection();
+			P9.bAccepted = false;
+			P9.AcceptedTargetKey = NAME_None;
+			P9.AcceptedSinceTime = -1.0f;
+			P9.LastReleaseReason = OldReason;
+			P9.LastReleaseTime = ElapsedSeconds;
+			++P9.ReleaseCount;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f release target=%s accepted=%s reason=%s hadRequest=1 hadAccept=1"),
+				ElapsedSeconds, *OldKey.ToString(), *OldKey.ToString(), *OldReason.ToString());
+		}
+	}
+	const RTSP9::EAcceptDecision Decision = RTSP9::DecideAccept(true, P9.RequestedTargetKey, P9.AcceptedTargetKey,
+		P9.bAccepted, ElapsedSeconds, P9.AcceptedSinceTime, RTSP9::MinSwitchIntervalSeconds);
+	if (Decision == RTSP9::EAcceptDecision::Dedupe)
+	{
+		return;
+	}
+	if (Decision == RTSP9::EAcceptDecision::DebounceReject)
+	{
+		if (P9.LastRejectRequestSerial != P9.RequestSerial)
+		{
+			P9.LastRejectRequestSerial = P9.RequestSerial;
+			++P9.AcceptRejectDebounceCount;
+			UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f switch_debounce keep=%s requested=%s dwell=%.2f min=%.2f"),
+				ElapsedSeconds, *P9.AcceptedTargetKey.ToString(), *P9.RequestedTargetKey.ToString(),
+				ElapsedSeconds - P9.AcceptedSinceTime, RTSP9::MinSwitchIntervalSeconds);
+		}
+		return;
+	}
+	if (Decision != RTSP9::EAcceptDecision::Accept)
+	{
+		return;
+	}
+	if (P9.bAccepted && P9.AcceptedTargetKey != P9.RequestedTargetKey)
+	{
+		++P9.SwitchCount;
+		++P9.ReleaseCount;
+		P9.LastReleaseReason = FName(TEXT("switch_target"));
+		P9.LastReleaseTime = ElapsedSeconds;
+		UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f release target=%s accepted=%s reason=switch_target hadRequest=1 hadAccept=1"),
+			ElapsedSeconds, *P9.RequestedTargetKey.ToString(), *P9.AcceptedTargetKey.ToString());
+	}
+	P9ClearAppliedSelection();
+	P9.bAccepted = true;
+	P9.AcceptedTargetKey = P9.RequestedTargetKey;
+	P9.AcceptedSinceTime = ElapsedSeconds;
+	P9.LastAcceptTime = ElapsedSeconds;
+	++P9.AcceptCount;
+	UE_LOG(LogTemp, Warning, TEXT("[P9Coord] t=%.2f accept shooter=%s target=%s dist=%.0f reason=%s requestSerial=%llu"),
+		ElapsedSeconds, *Units[ShooterIdx].UnitKey.ToString(), *P9.AcceptedTargetKey.ToString(), Dist,
+		*P9.RequestedReason.ToString(), static_cast<unsigned long long>(P9.RequestSerial));
+}
+
+void URTSCombatSimulation::ApplyP9ToTrustedG7Unit(int32 UnitIndex)
+{
+	if (!Units.IsValidIndex(UnitIndex))
+	{
+		return;
+	}
+	FUnit& Unit = Units[UnitIndex];
+	if (!P9.bAccepted || P9.AcceptedTargetKey.IsNone() || !IsP9CoordEnabled())
+	{
+		Unit.bP9SelectedTarget = false;
+		if (P9.AppliedShooterIndex == UnitIndex) { P9ClearAppliedSelection(); }
+		return;
+	}
+	int32 ShooterIdx = INDEX_NONE;
+	uint8 EligByte = 0;
+	float Dist = 0.0f;
+	if (!EvaluateP9TargetForG7(P9.AcceptedTargetKey, &ShooterIdx, &EligByte, &Dist) || ShooterIdx != UnitIndex)
+	{
+		// Not locally legal for this vehicle right now: release the P9-selected target so original fire control falls back.
+		Unit.bP9SelectedTarget = false;
+		if (P9.AppliedShooterIndex == UnitIndex) { P9ClearAppliedSelection(); }
+		return;
+	}
+	const int32 TargetIdx = FindUnitIndexByKey(P9.AcceptedTargetKey);
+	if (!Units.IsValidIndex(TargetIdx))
+	{
+		Unit.bP9SelectedTarget = false;
+		if (P9.AppliedShooterIndex == UnitIndex) { P9ClearAppliedSelection(); }
+		return;
+	}
+	const FName TargetKey = Units[TargetIdx].UnitKey;
+	const bool bPreviouslyOwned = (P9.AppliedShooterIndex == UnitIndex && P9.AppliedTargetKey == TargetKey);
+	if (Unit.TargetIndex != TargetIdx)
+	{
+		// P9 actually selects/assigns this target now: this is the only path that marks support-fire ownership.
+		Unit.TargetIndex = TargetIdx;
+		Unit.bP9SelectedTarget = true;
+		P9.AppliedShooterIndex = UnitIndex;
+		P9.AppliedTargetKey = TargetKey;
+		EmitEvent(ERTSCombatEventType::TargetAcquired, Unit.UnitKey, TargetKey, Dist,
+			FString::Printf(TEXT("P9 coordinated support target %s"), *P9.AcceptedTargetKey.ToString()));
+	}
+	else if (bPreviouslyOwned)
+	{
+		// Same P9-owned target preserved across this refresh while it stays locally legal.
+		Unit.bP9SelectedTarget = true;
+	}
+	else
+	{
+		// Autonomous target happens to share the accepted key: P9 did not select it; never count as support fire.
+		Unit.bP9SelectedTarget = false;
+	}
+}
+
+FRTSP9CoordSnapshot URTSCombatSimulation::GetP9CoordSnapshot() const
+{
+	FRTSP9CoordSnapshot Out;
+	Out.bEnabled = IsP9CoordEnabled();
+	Out.bRequestActive = P9.bRequestActive;
+	Out.bAccepted = P9.bAccepted;
+	Out.RequestedTargetKey = P9.RequestedTargetKey;
+	Out.AcceptedTargetKey = P9.AcceptedTargetKey;
+	Out.RequestedReason = P9.RequestedReason;
+	Out.LastReleaseReason = P9.LastReleaseReason;
+	Out.LastRequestTime = P9.LastRequestTime;
+	Out.LastAcceptTime = P9.LastAcceptTime;
+	Out.LastReleaseTime = P9.LastReleaseTime;
+	Out.AcceptedSinceTime = P9.AcceptedSinceTime;
+	Out.RequestCount = P9.RequestCount;
+	Out.RepeatSuppressedCount = P9.RepeatSuppressedCount;
+	Out.AcceptCount = P9.AcceptCount;
+	Out.AcceptRejectDebounceCount = P9.AcceptRejectDebounceCount;
+	Out.SwitchCount = P9.SwitchCount;
+	Out.ReleaseCount = P9.ReleaseCount;
+	Out.InvalidRejects = P9.InvalidRejects;
+	Out.OutOfRangeRejects = P9.OutOfRangeRejects;
+	Out.NoLosRejects = P9.NoLosRejects;
+	Out.FogRejects = P9.FogRejects;
+	Out.G2RetreatReleases = P9.G2RetreatReleases;
+	Out.VehicleLostReleases = P9.VehicleLostReleases;
+	Out.TargetLostReleases = P9.TargetLostReleases;
+	Out.OtherReleases = P9.OtherReleases;
+	Out.G2NoAuthReleases = P9.G2NoAuthReleases;
+	Out.bCoordinatedSelectionActive = P9.bAccepted && P9.AppliedShooterIndex != INDEX_NONE && !P9.AppliedTargetKey.IsNone();
+	if (Out.bCoordinatedSelectionActive && Units.IsValidIndex(P9.AppliedShooterIndex))
+	{
+		Out.CoordinatedShooterKey = Units[P9.AppliedShooterIndex].UnitKey;
+	}
+	Out.G2InfantryAlive = CountAliveInfantryInGroup(EnemyAIGroupId);
+	Out.bG2Retreating = IsSquadRetreating(EnemyAIGroupId);
+	Out.bG7Retreating = IsSquadRetreating(CombatGroupG7Id);
+	Out.SupportFireAttempts = P9.SupportFireAttempts;
+	Out.SupportShots = P9.SupportShots;
+	Out.SupportHits = P9.SupportHits;
+	Out.SupportDamageApplied = P9.SupportDamageApplied;
+	Out.SupportKills = P9.SupportKills;
+	Out.LastFireTargetKey = P9.LastFireTargetKey;
+	Out.LastFireTime = P9.LastFireTime;
+	Out.LastFireDamage = P9.LastFireDamage;
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.GroupKey == CombatGroupG7Id && Unit.Faction == ERTSCombatFaction::Enemy && IsArmoredVehicleUnit(Unit) && Unit.bAlive)
+		{
+			++Out.G7TrustedAlive;
+		}
+	}
+	const FName TargetKey = P9.bRequestActive ? P9.RequestedTargetKey : (P9.bAccepted ? P9.AcceptedTargetKey : NAME_None);
+	const int32 TargetIdx = FindUnitIndexByKey(TargetKey);
+	if (Units.IsValidIndex(TargetIdx))
+	{
+		const FUnit& TargetUnit = Units[TargetIdx];
+		const bool bTargetAliveOpposing = TargetUnit.bAlive && TargetUnit.Faction != ERTSCombatFaction::Enemy;
+		// Real-time legality read-only: faction visibility is gated before any coordinate/LOS read.
+		const bool bFactionVisible = bTargetAliveOpposing
+			&& (!FogState.IsActive() || ComputeUnitVisibleTo(ERTSCombatFaction::Enemy, TargetIdx));
+		Out.bTargetVisibleToG2 = bFactionVisible;
+		if (bFactionVisible)
+		{
+			Out.bG2LocalSight = IsP9TargetVisibleToActiveG2(TargetIdx);
+			float BestDist = 0.0f;
+			const FVector TargetLoc = TargetUnit.Actor.IsValid() ? TargetUnit.Actor->GetActorLocation() : TargetUnit.LastLocation;
+			for (int32 Index = 0; Index < Units.Num(); ++Index)
+			{
+				const FUnit& Unit = Units[Index];
+				if (Unit.GroupKey != CombatGroupG7Id || Unit.Faction != ERTSCombatFaction::Enemy || !IsArmoredVehicleUnit(Unit) || !Unit.bAlive)
+				{
+					continue;
+				}
+				const FVector ShooterLoc = Unit.Actor.IsValid() ? Unit.Actor->GetActorLocation() : Unit.LastLocation;
+				const float Dist = static_cast<float>(FVector::Dist(ShooterLoc, TargetLoc));
+				if (BestDist <= 0.0f || Dist < BestDist) { BestDist = Dist; }
+				if (Dist <= CombatRange) { Out.bTargetInRange = true; }
+				const bool bLos = HasLineOfSightBetween(Index, TargetIdx);
+				if (bLos) { Out.bTargetLineOfSight = true; }
+				if (bLos && Dist <= CombatRange) { Out.bTargetVisibleToG7 = true; }
+			}
+			Out.TargetDistanceToG7 = BestDist;
+		}
+	}
+	return Out;
+}
+
 void URTSCombatSimulation::Tick(float DeltaTime)
 {
 	UWorld* World = GetWorld();
@@ -3968,7 +6589,9 @@ void URTSCombatSimulation::Tick(float DeltaTime)
 	}
 	const bool bAllowAcquire = !bBufferActive;
 	RefreshOcclusionAndTargets(bAllowAcquire);
+	UpdateVehicleTurrets();
 	UpdateEnemyAI(Dt, bAllowAcquire);
+	UpdateP9SquadDispatch(Dt, bAllowAcquire);
 	if (bAllowAcquire && Outcome == ERTSCombatOutcome::Ongoing)
 	{
 		for (int32 Index = 0; Index < Units.Num() && Outcome == ERTSCombatOutcome::Ongoing; ++Index)
@@ -3978,7 +6601,9 @@ void URTSCombatSimulation::Tick(float DeltaTime)
 			{
 				continue;
 			}
-			if (Unit.FireCooldown <= 0.0f && Unit.Energy >= EnergyCostPerPulse)
+			const bool bVehicle = IsArmoredVehicleUnit(Unit);
+			const bool bAntiArmorVsVehicle = !bVehicle && IsAntiArmorUnit(Unit) && IsArmoredVehicleUnit(Units[Unit.TargetIndex]);
+			if (Unit.FireCooldown <= 0.0f && (bVehicle || bAntiArmorVsVehicle || Unit.Energy >= EnergyCostPerPulse))
 			{
 				FirePulse(Index, Unit.TargetIndex);
 			}
@@ -3997,6 +6622,8 @@ void URTSCombatSimulation::Tick(float DeltaTime)
 			UpdateOutcome();
 		}
 	}
+	// P7 supply income settles on the same game clock after this step's garrison and outcome settlement.
+	UpdateSupplyState(EffectiveMatchDeltaSeconds);
 }
 
 FRTSCombatSnapshot URTSCombatSimulation::GetSnapshot() const
@@ -4098,7 +6725,6 @@ FRTSCombatSnapshot URTSCombatSimulation::GetSnapshot() const
 		Snapshot.Units.Add(MoveTemp(Entry));
 		if (Unit.Faction == ERTSCombatFaction::Friendly)
 		{
-			++Snapshot.FriendlyTotal;
 			if (Unit.bAlive) { ++Snapshot.FriendlyAlive; }
 		}
 		else
@@ -4107,6 +6733,27 @@ FRTSCombatSnapshot URTSCombatSimulation::GetSnapshot() const
 			if (Unit.bAlive) { ++Snapshot.EnemyAlive; }
 		}
 	}
+	// P8: registered G5/G6 units form a separate extra establishment outside the original G1/G3/G4 roster.
+	int32 P8ExtraEstablishment = 0;
+	for (const FUnit& Unit : Units)
+	{
+		if (Unit.Faction == ERTSCombatFaction::Friendly && (Unit.GroupKey == CombatGroupG5Id || Unit.GroupKey == CombatGroupG6Id))
+		{
+			++P8ExtraEstablishment;
+		}
+	}
+	bool bFriendlyG1Present = false;
+	bool bFriendlyG3Present = false;
+	bool bFriendlyG4Present = false;
+	for (const TPair<FName, FSquadState>& Pair : Squads)
+	{
+		if (Pair.Value.Faction != ERTSCombatFaction::Friendly) { continue; }
+		if (Pair.Key == FName(TEXT("P02_Combat_G1"))) { bFriendlyG1Present = true; }
+		else if (Pair.Key == FName(TEXT("P02_Combat_G3"))) { bFriendlyG3Present = true; }
+		else if (Pair.Key == RTSSupply::ReinforcementGroup()) { bFriendlyG4Present = true; }
+	}
+	Snapshot.FriendlyTotal += RTSSupply::ComputeFriendlyRosterCap(bFriendlyG1Present, bFriendlyG3Present, bFriendlyG4Present, Supply.bReinforcementUsed)
+		+ P8ExtraEstablishment;
 	TArray<FName> SquadKeys;
 	Squads.GenerateKeyArray(SquadKeys);
 	SquadKeys.Sort(FNameLexicalLess());
@@ -4163,10 +6810,11 @@ FRTSCombatSnapshot URTSCombatSimulation::GetSnapshot() const
 		bool bEnemyPresent = false;
 		SampleCapturePresence(bFriendlyPresent, bEnemyPresent);
 		const int32 EvacEligible = CountEvacEligibleFriendlies();
+		const int32 FriendlyInfantryAlive = CountAliveInfantry(ERTSCombatFaction::Friendly);
 		const double TickSeconds = FMath::Max(0.0001, CampaignConfig.TickSeconds);
 		const int32 MatchTicks = FMath::Max(1, CampaignConfig.MatchTicks);
-		const int32 RequiredUnits = Snapshot.FriendlyAlive > 0
-			? FMath::Min(FMath::Max(1, CampaignConfig.EvacRequiredUnits), Snapshot.FriendlyAlive) : 0;
+		const int32 RequiredUnits = FriendlyInfantryAlive > 0
+			? FMath::Min(FMath::Max(1, CampaignConfig.EvacRequiredUnits), FriendlyInfantryAlive) : 0;
 
 		Snapshot.CaptureGoalScoreTenths = 0;
 		Snapshot.CaptureGoalScore = 0.0f;
@@ -4217,7 +6865,7 @@ FRTSCombatSnapshot URTSCombatSimulation::GetSnapshot() const
 		Snapshot.CampaignMatchSeconds = Snapshot.MatchTimeElapsed;
 		Snapshot.CampaignMatchRemainingSeconds = Snapshot.MatchTimeRemaining;
 		Snapshot.CampaignStatusText = RTSCaptureRules::DescribeCampaignStatus(CampaignState, CampaignConfig,
-			bBriefingActive, bFriendlyPresent, bEnemyPresent, EvacEligible, Snapshot.FriendlyAlive);
+			bBriefingActive, bFriendlyPresent, bEnemyPresent, EvacEligible, FriendlyInfantryAlive);
 		Snapshot.CaptureStatusText = Snapshot.CampaignStatusText;
 	}
 	else if (bCaptureEnabled)
@@ -6240,4 +8888,413 @@ static FAutoConsoleCommandWithWorldAndArgs GRTSAIProbeCommand(
 	TEXT("RTS.AIProbe"),
 	TEXT("Read-only G2 AI probe: pure focus ordering/debounce/cadence/fire checks + live snapshot report"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&RunRTSAIProbeCommand));
+
+static void RunRTSP9ProbeCommand(const TArray<FString>& Args, UWorld* World)
+{
+	int32 Passed = 0;
+	int32 Total = 0;
+	auto Expect = [&](const TCHAR* Name, bool bOk, const FString& Detail)
+	{
+		++Total;
+		if (bOk) { ++Passed; }
+		UKismetSystemLibrary::PrintString(World, FString::Printf(TEXT("[RTSP9Probe] %s %s %s"),
+			bOk ? TEXT("PASS") : TEXT("FAIL"), Name, *Detail), true, true,
+			bOk ? FLinearColor(0.35f, 1.0f, 0.65f) : FLinearColor(1.0f, 0.25f, 0.2f), 8.0f, FName(TEXT("RTSP9Probe")));
+	};
+	auto Support = [](bool bEnabled, bool bShooterAlive, bool bWithdrawing, bool bIdxValid, bool bTargetAlive,
+		bool bOpposing, float Dist, float Range, bool bLos, bool bFog, bool bG2Sight)
+	{
+		RTSP9::FSupportCheckInput In;
+		In.bEnabled = bEnabled;
+		In.bShooterAlive = bShooterAlive;
+		In.bShooterWithdrawing = bWithdrawing;
+		In.bTargetIndexValid = bIdxValid;
+		In.bTargetAlive = bTargetAlive;
+		In.bOpposingFaction = bOpposing;
+		In.Distance = Dist;
+		In.Range = Range;
+		In.bLineOfSight = bLos;
+		In.bFogVisible = bFog;
+		In.bG2LocalSight = bG2Sight;
+		return RTSP9::EvaluateSupport(In);
+	};
+
+	// 1. CVar readable (not modified by probe) + pure support eligibility matrix (alive/retreat/range/local LOS/fog/G2 local sight).
+	{
+		const int32 RawCvar = CVarRTSP9Coord.GetValueOnGameThread();
+		using RTSP9::EEligibility;
+		const bool bOk = Support(true, true, false, true, true, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::Ok
+			&& Support(true, true, false, true, true, true, 2600.0f, 2600.0f, true, true, true) == EEligibility::Ok
+			&& Support(false, true, false, true, true, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::Disabled
+			&& Support(true, false, false, true, true, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::NoShooter
+			&& Support(true, true, true, true, true, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::ShooterRetreating
+			&& Support(true, true, false, false, true, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::NoTarget
+			&& Support(true, true, false, true, false, true, 1000.0f, 2600.0f, true, true, true) == EEligibility::TargetDead
+			&& Support(true, true, false, true, true, false, 1000.0f, 2600.0f, true, true, true) == EEligibility::SameFaction
+			&& Support(true, true, false, true, true, true, 2600.1f, 2600.0f, true, true, true) == EEligibility::OutOfRange
+			&& Support(true, true, false, true, true, true, 1000.0f, 2600.0f, false, true, true) == EEligibility::NoLineOfSight
+			&& Support(true, true, false, true, true, true, 1000.0f, 2600.0f, true, false, true) == EEligibility::NotVisible
+			&& Support(true, true, false, true, true, true, 1000.0f, 2600.0f, true, true, false) == EEligibility::NotVisible;
+		Expect(TEXT("cvar_and_eligibility_matrix"), (RawCvar == 0 || RawCvar == 1) && bOk,
+			FString::Printf(TEXT("cvarRTS.P9Coord=%d defaultEnabled=%d matrix=%d"), RawCvar, RawCvar != 0 ? 1 : 0, bOk ? 1 : 0));
+	}
+
+	// 1b. Pure support-fire attribution guard: autonomous same-key target must never count as P9 support fire.
+	{
+		const FName A(TEXT("BlueA"));
+		const FName B(TEXT("BlueB"));
+		const bool bOk = RTSP9::IsP9SelectedSupportShot(true, true, true, true, A, A)
+			&& !RTSP9::IsP9SelectedSupportShot(true, true, false, true, A, A)
+			&& !RTSP9::IsP9SelectedSupportShot(true, true, true, false, A, A)
+			&& !RTSP9::IsP9SelectedSupportShot(true, true, true, true, A, B)
+			&& !RTSP9::IsP9SelectedSupportShot(false, true, true, true, A, A)
+			&& !RTSP9::IsP9SelectedSupportShot(true, false, true, true, A, A);
+		Expect(TEXT("support_selection_guard"), bOk, FString::Printf(TEXT("selectedOnly=%d"), bOk ? 1 : 0));
+	}
+
+	// 2. Pure accept/debounce/dedupe decisions: same accepted target dedupes, fast switch waits for dwell, elapsed dwell switches.
+	{
+		using RTSP9::EAcceptDecision;
+		const FName A(TEXT("BlueA"));
+		const FName B(TEXT("BlueB"));
+		const EAcceptDecision DDisabled = RTSP9::DecideAccept(false, A, NAME_None, false, 10.0f, -1.0f, 1.5f);
+		const EAcceptDecision DNone = RTSP9::DecideAccept(true, NAME_None, NAME_None, false, 10.0f, -1.0f, 1.5f);
+		const EAcceptDecision DAccept = RTSP9::DecideAccept(true, A, NAME_None, false, 10.0f, -1.0f, 1.5f);
+		const EAcceptDecision DDedupe = RTSP9::DecideAccept(true, A, A, true, 10.4f, 10.0f, 1.5f);
+		const EAcceptDecision DDebounce = RTSP9::DecideAccept(true, B, A, true, 11.0f, 10.0f, 1.5f);
+		const EAcceptDecision DSwitch = RTSP9::DecideAccept(true, B, A, true, 11.6f, 10.0f, 1.5f);
+		const bool bOk = DDisabled == EAcceptDecision::Disabled && DNone == EAcceptDecision::NoRequest
+			&& DAccept == EAcceptDecision::Accept && DDedupe == EAcceptDecision::Dedupe
+			&& DDebounce == EAcceptDecision::DebounceReject && DSwitch == EAcceptDecision::Accept;
+		Expect(TEXT("accept_debounce_dedupe"), bOk,
+			FString::Printf(TEXT("disabled=%s none=%s accept=%s dedupe=%s debounce=%s switchAfterDwell=%s"),
+				RTSP9::AcceptDecisionName(DDisabled), RTSP9::AcceptDecisionName(DNone), RTSP9::AcceptDecisionName(DAccept),
+				RTSP9::AcceptDecisionName(DDedupe), RTSP9::AcceptDecisionName(DDebounce), RTSP9::AcceptDecisionName(DSwitch)));
+	}
+
+	// 3. Live read-only report: actual runtime coordination stats (no mutation, no reset, hidden units never inspected).
+	{
+		URTSCombatSimulation* Simulation = World ? World->GetSubsystem<URTSCombatSimulation>() : nullptr;
+		bool bOk = false;
+		FString Detail = TEXT("no simulation");
+		if (Simulation)
+		{
+			const FRTSP9CoordSnapshot S = Simulation->GetP9CoordSnapshot();
+			bool bInvariants = true;
+			if (!S.bEnabled && (S.bAccepted || S.bRequestActive || S.bCoordinatedSelectionActive)) { bInvariants = false; }
+			if (S.bRequestActive && S.RequestedTargetKey.IsNone()) { bInvariants = false; }
+			if (S.bAccepted && (S.AcceptedTargetKey.IsNone() || !S.bRequestActive)) { bInvariants = false; }
+			if (S.SupportHits > S.SupportShots || S.SupportShots > S.SupportFireAttempts) { bInvariants = false; }
+			if (S.RequestCount < 0 || S.AcceptCount < 0 || S.ReleaseCount < 0 || S.RepeatSuppressedCount < 0) { bInvariants = false; }
+			if (S.SupportDamageApplied < 0.0f || !FMath::IsFinite(S.SupportDamageApplied)) { bInvariants = false; }
+			if (S.bTargetVisibleToG7 && (!S.bTargetInRange || !S.bTargetLineOfSight)) { bInvariants = false; }
+			if ((S.bTargetInRange || S.bTargetLineOfSight || S.bTargetVisibleToG7) && (!S.bTargetVisibleToG2 || S.G7TrustedAlive <= 0)) { bInvariants = false; }
+			if (S.bG2LocalSight && !S.bTargetVisibleToG2) { bInvariants = false; }
+			if (S.bCoordinatedSelectionActive && (!S.bAccepted || S.CoordinatedShooterKey.IsNone())) { bInvariants = false; }
+			bOk = bInvariants;
+			Detail = FString::Printf(TEXT("enabled=%d request=%d accepted=%d reqTarget=%s reqReason=%s accTarget=%s lastRelease=%s requests=%d repeatSuppressed=%d accepts=%d debounceRejects=%d switches=%d releases=%d invalid=%d outOfRange=%d noLos=%d fog=%d g2Retreat=%d vehLost=%d targetLost=%d g2NoAuth=%d other=%d g2Alive=%d g2Retreating=%d g7Alive=%d g7Retreating=%d tgtVisEnemy=%d g2LocalSight=%d tgtVisG7=%d tgtRange=%d tgtLos=%d tgtDist=%.0f selActive=%d selShooter=%s fireAttempts=%d supportShots=%d supportHits=%d supportDmg=%.0f supportKills=%d lastFireTarget=%s lastFireT=%.2f lastFireDmg=%.0f"),
+				S.bEnabled ? 1 : 0, S.bRequestActive ? 1 : 0, S.bAccepted ? 1 : 0,
+				S.RequestedTargetKey.IsNone() ? TEXT("none") : *S.RequestedTargetKey.ToString(),
+				S.RequestedReason.IsNone() ? TEXT("none") : *S.RequestedReason.ToString(),
+				S.AcceptedTargetKey.IsNone() ? TEXT("none") : *S.AcceptedTargetKey.ToString(),
+				S.LastReleaseReason.IsNone() ? TEXT("none") : *S.LastReleaseReason.ToString(),
+				S.RequestCount, S.RepeatSuppressedCount, S.AcceptCount, S.AcceptRejectDebounceCount, S.SwitchCount, S.ReleaseCount,
+				S.InvalidRejects, S.OutOfRangeRejects, S.NoLosRejects, S.FogRejects, S.G2RetreatReleases, S.VehicleLostReleases,
+				S.TargetLostReleases, S.G2NoAuthReleases, S.OtherReleases, S.G2InfantryAlive, S.bG2Retreating ? 1 : 0, S.G7TrustedAlive, S.bG7Retreating ? 1 : 0,
+				S.bTargetVisibleToG2 ? 1 : 0, S.bG2LocalSight ? 1 : 0, S.bTargetVisibleToG7 ? 1 : 0, S.bTargetInRange ? 1 : 0, S.bTargetLineOfSight ? 1 : 0,
+				S.TargetDistanceToG7, S.bCoordinatedSelectionActive ? 1 : 0, S.CoordinatedShooterKey.IsNone() ? TEXT("none") : *S.CoordinatedShooterKey.ToString(),
+				S.SupportFireAttempts, S.SupportShots, S.SupportHits, S.SupportDamageApplied, S.SupportKills,
+				S.LastFireTargetKey.IsNone() ? TEXT("none") : *S.LastFireTargetKey.ToString(), S.LastFireTime, S.LastFireDamage);
+		}
+		Expect(TEXT("live_readonly_report"), bOk, Detail);
+	}
+
+	const bool bAll = Passed == Total;
+	UKismetSystemLibrary::PrintString(World, FString::Printf(TEXT("[RTSP9Probe] %s %d/%d checks (pure eligibility/debounce/dedupe + read-only live coordination report; live match untouched)"),
+		bAll ? TEXT("PASS") : TEXT("FAIL"), Passed, Total), true, true,
+		bAll ? FLinearColor(0.35f, 1.0f, 0.65f) : FLinearColor(1.0f, 0.25f, 0.2f), 10.0f, FName(TEXT("RTSP9Probe")));
+	if (!bAll)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[RTSP9Probe] FAIL %d/%d checks"), Passed, Total);
+	}
+}
+static FAutoConsoleCommandWithWorldAndArgs GRTSP9ProbeCommand(
+	TEXT("RTS.P9Probe"),
+	TEXT("Read-only P9 probe: RTS.P9Coord value, pure G7 support eligibility/debounce checks + live G2->G7 coordination stats"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&RunRTSP9ProbeCommand));
+
+static void RunRTSP9TacticsProbeCommand(const TArray<FString>& Args, UWorld* World)
+{
+	int32 Passed = 0;
+	int32 Total = 0;
+	auto Expect = [&](const TCHAR* Name, bool bOk, const FString& Detail)
+	{
+		++Total;
+		if (bOk) { ++Passed; }
+		UKismetSystemLibrary::PrintString(World, FString::Printf(TEXT("[RTSP9TacticsProbe] %s %s %s"),
+			bOk ? TEXT("PASS") : TEXT("FAIL"), Name, *Detail), true, true,
+			bOk ? FLinearColor(0.35f, 1.0f, 0.65f) : FLinearColor(1.0f, 0.25f, 0.2f), 8.0f, FName(TEXT("RTSP9TacticsProbe")));
+	};
+	using namespace RTSP9Tactics;
+	auto MakeSquad = [](const TCHAR* Key, const FVector& Location, int32 Alive, int32 InitialAlive, float Suppression, float Morale)
+	{
+		FSquadSituation Squad;
+		Squad.GroupKey = FName(Key);
+		Squad.Centroid = Location;
+		Squad.Alive = Alive;
+		Squad.InitialAlive = InitialAlive;
+		Squad.Suppression = Suppression;
+		Squad.Morale = Morale;
+		return Squad;
+	};
+	auto MakeContext = [](bool bAddContact, const FVector& ContactLocation, float Age, bool bVisible)
+	{
+		FContext Context;
+		Context.ObjectiveCenter = FVector(0.0, 0.0, 0.0);
+		Context.ObjectiveRadius = 520.0f;
+		Context.bHasObjective = true;
+		Context.MemorySeconds = 6.0f;
+		if (bAddContact)
+		{
+			FKnownContact Contact;
+			Contact.UnitKey = FName(TEXT("BlueContact"));
+			Contact.Location = ContactLocation;
+			Contact.Age = Age;
+			Contact.bVisible = bVisible;
+			Context.Contacts.Add(Contact);
+		}
+		return Context;
+	};
+	const TArray<FClaim> NoClaims;
+	const FSquadSituation WeakNear = MakeSquad(TEXT("Near"), FVector(-600.0, 0.0, 0.0), 1, 3, 75.0f, 30.0f);
+	const FSquadSituation StrongFar = MakeSquad(TEXT("Far"), FVector(-4500.0, 0.0, 0.0), 3, 3, 0.0f, 100.0f);
+	const FContext CtxVis = MakeContext(true, FVector(-1500.0, 800.0, 0.0), 0.0f, true);
+	const FContext CtxMirror = MakeContext(true, FVector(-1500.0, -800.0, 0.0), 0.0f, true);
+	const FContext CtxEmpty = MakeContext(false, FVector::ZeroVector, 0.0f, false);
+	const FContext CtxStale = MakeContext(true, FVector(-1500.0, 800.0, 0.0), 7.0f, false);
+	const FContext CtxMemory = MakeContext(true, FVector(-1500.0, 800.0, 0.0), 2.0f, false);
+
+	// 1. Role candidates derive from situation: weak/close unit holds the public objective, strong far unit with fresh intel flanks.
+	{
+		TArray<FSquadSituation> Squads;
+		TArray<FDecision> Decisions;
+		Squads.Add(WeakNear);
+		PlanAssignments(Squads, CtxVis, NoClaims, Decisions);
+		const bool bWeakHold = Decisions.Num() == 1 && Decisions[0].Role == ERole::Hold;
+		Squads[0] = StrongFar;
+		PlanAssignments(Squads, CtxVis, NoClaims, Decisions);
+		const bool bStrongFlank = Decisions.Num() == 1 && Decisions[0].Role == ERole::Flank
+			&& Decisions[0].Side == -1 && FMath::IsNearlyEqual(Decisions[0].Desired.Y, -940.0, 5.0);
+		Expect(TEXT("situation_roles"), bWeakHold && bStrongFlank,
+			FString::Printf(TEXT("weakNearRole=%s strongFarRole=%s strongSide=%d strongDest=(%.0f,%.0f)"),
+				bWeakHold ? TEXT("hold") : TEXT("other"), bStrongFlank ? TEXT("flank") : TEXT("other"),
+				Decisions.Num() > 0 ? Decisions[0].Side : 0, Decisions.Num() > 0 ? Decisions[0].Desired.X : 0.0f, Decisions.Num() > 0 ? Decisions[0].Desired.Y : 0.0f));
+	}
+
+	// 2. Mirrored enemy contacts flip flank side (relative geometry, never squad id).
+	{
+		TArray<FSquadSituation> Squads;
+		TArray<FDecision> DecisionsA;
+		TArray<FDecision> DecisionsB;
+		Squads.Add(StrongFar);
+		PlanAssignments(Squads, CtxVis, NoClaims, DecisionsA);
+		PlanAssignments(Squads, CtxMirror, NoClaims, DecisionsB);
+		const bool bOk = DecisionsA.Num() == 1 && DecisionsB.Num() == 1
+			&& DecisionsA[0].Role == ERole::Flank && DecisionsB[0].Role == ERole::Flank
+			&& DecisionsA[0].Side == -1 && DecisionsB[0].Side == 1
+			&& FMath::IsNearlyEqual(DecisionsA[0].Desired.X, DecisionsB[0].Desired.X, 1.0)
+			&& FMath::IsNearlyEqual(DecisionsA[0].Desired.Y, -DecisionsB[0].Desired.Y, 1.0);
+		Expect(TEXT("mirror_contacts_flip_side"), bOk,
+			FString::Printf(TEXT("a=(role%s side=%d dest=%.0f,%.0f) b=(role%s side=%d dest=%.0f,%.0f)"),
+				DecisionsA.Num() > 0 ? RoleName(DecisionsA[0].Role) : TEXT("none"), DecisionsA.Num() > 0 ? DecisionsA[0].Side : 0,
+				DecisionsA.Num() > 0 ? DecisionsA[0].Desired.X : 0.0f, DecisionsA.Num() > 0 ? DecisionsA[0].Desired.Y : 0.0f,
+				DecisionsB.Num() > 0 ? RoleName(DecisionsB[0].Role) : TEXT("none"), DecisionsB.Num() > 0 ? DecisionsB[0].Side : 0,
+				DecisionsB.Num() > 0 ? DecisionsB[0].Desired.X : 0.0f, DecisionsB.Num() > 0 ? DecisionsB[0].Desired.Y : 0.0f));
+	}
+
+	// 3. Swapping positions/stats between two keys keeps missions attached to the situation, not the squad number.
+	{
+		TArray<FSquadSituation> Before;
+		Before.Add(MakeSquad(TEXT("P02_Combat_G8"), WeakNear.Centroid, WeakNear.Alive, WeakNear.InitialAlive, WeakNear.Suppression, WeakNear.Morale));
+		Before.Add(MakeSquad(TEXT("P02_Combat_G9"), StrongFar.Centroid, StrongFar.Alive, StrongFar.InitialAlive, StrongFar.Suppression, StrongFar.Morale));
+		TArray<FSquadSituation> After;
+		After.Add(MakeSquad(TEXT("P02_Combat_G8"), StrongFar.Centroid, StrongFar.Alive, StrongFar.InitialAlive, StrongFar.Suppression, StrongFar.Morale));
+		After.Add(MakeSquad(TEXT("P02_Combat_G9"), WeakNear.Centroid, WeakNear.Alive, WeakNear.InitialAlive, WeakNear.Suppression, WeakNear.Morale));
+		TArray<FDecision> DB;
+		TArray<FDecision> DA;
+		PlanAssignments(Before, CtxVis, NoClaims, DB);
+		PlanAssignments(After, CtxVis, NoClaims, DA);
+		const FDecision* NearBefore = DB.FindByPredicate([](const FDecision& D) { return D.GroupKey == FName(TEXT("P02_Combat_G8")); });
+		const FDecision* FarBefore = DB.FindByPredicate([](const FDecision& D) { return D.GroupKey == FName(TEXT("P02_Combat_G9")); });
+		const FDecision* FarAfter = DA.FindByPredicate([](const FDecision& D) { return D.GroupKey == FName(TEXT("P02_Combat_G8")); });
+		const FDecision* NearAfter = DA.FindByPredicate([](const FDecision& D) { return D.GroupKey == FName(TEXT("P02_Combat_G9")); });
+		auto SameMission = [](const FDecision* A, const FDecision* B)
+		{
+			return A && B && A->Role == B->Role && A->Side == B->Side
+				&& FVector::Dist2D(A->Desired, B->Desired) <= 1.0f;
+		};
+		const bool bOk = NearBefore && FarBefore && FarAfter && NearAfter
+			&& NearBefore->Role == ERole::Hold && FarBefore->Role == ERole::Flank
+			&& SameMission(FarBefore, FarAfter) && SameMission(NearBefore, NearAfter);
+		Expect(TEXT("swap_positions_follow_situation"), bOk,
+			FString::Printf(TEXT("beforeNear=%s beforeFar=%s afterFarRole=%s afterNearRole=%s"),
+				NearBefore ? RoleName(NearBefore->Role) : TEXT("none"), FarBefore ? RoleName(FarBefore->Role) : TEXT("none"),
+				FarAfter ? RoleName(FarAfter->Role) : TEXT("none"), NearAfter ? RoleName(NearAfter->Role) : TEXT("none")));
+	}
+
+	// 4. Information loss / expiry: fresh intel -> flank; no contact or stale memory -> hold; timely memory still usable.
+	{
+		TArray<FSquadSituation> Squads;
+		Squads.Add(StrongFar);
+		TArray<FDecision> DVis;
+		TArray<FDecision> DEmpty;
+		TArray<FDecision> DStale;
+		TArray<FDecision> DMemory;
+		PlanAssignments(Squads, CtxVis, NoClaims, DVis);
+		PlanAssignments(Squads, CtxEmpty, NoClaims, DEmpty);
+		PlanAssignments(Squads, CtxStale, NoClaims, DStale);
+		PlanAssignments(Squads, CtxMemory, NoClaims, DMemory);
+		const bool bOk = DVis.Num() == 1 && DEmpty.Num() == 1 && DStale.Num() == 1 && DMemory.Num() == 1
+			&& DVis[0].Role == ERole::Flank
+			&& DEmpty[0].Role != ERole::Flank && DEmpty[0].Role != ERole::Support && DEmpty[0].Role == ERole::Hold
+			&& DStale[0].Role == ERole::Hold && DStale[0].Role != ERole::Flank
+			&& DMemory[0].Role == ERole::Flank && DMemory[0].Side == -1;
+		Expect(TEXT("information_loss_and_expiry"), bOk,
+			FString::Printf(TEXT("visible=%s empty=%s staleAge7=%s memoryAge2=%s"),
+				DVis.Num() > 0 ? RoleName(DVis[0].Role) : TEXT("none"), DEmpty.Num() > 0 ? RoleName(DEmpty[0].Role) : TEXT("none"),
+				DStale.Num() > 0 ? RoleName(DStale[0].Role) : TEXT("none"), DMemory.Num() > 0 ? RoleName(DMemory[0].Role) : TEXT("none")));
+	}
+
+	// 5. Inter-squad claim exclusion splits two similar strong squads onto opposite flank sides.
+	{
+		TArray<FSquadSituation> Squads;
+		Squads.Add(MakeSquad(TEXT("A"), FVector(-4500.0, 0.0, 0.0), 3, 3, 0.0f, 100.0f));
+		Squads.Add(MakeSquad(TEXT("B"), FVector(-4500.0, 100.0, 0.0), 3, 3, 0.0f, 100.0f));
+		TArray<FDecision> Decisions;
+		PlanAssignments(Squads, CtxVis, NoClaims, Decisions);
+		const bool bOk = Decisions.Num() == 2 && Decisions[0].Role == ERole::Flank && Decisions[1].Role == ERole::Flank
+			&& Decisions[0].Side != Decisions[1].Side && FVector::Dist2D(Decisions[0].Desired, Decisions[1].Desired) >= 1500.0f;
+		Expect(TEXT("claim_exclusion_no_congestion"), bOk,
+			FString::Printf(TEXT("sideA=%d sideB=%d destDist=%.0f"),
+				Decisions.Num() > 0 ? Decisions[0].Side : 0, Decisions.Num() > 1 ? Decisions[1].Side : 0,
+				Decisions.Num() > 1 ? FVector::Dist2D(Decisions[0].Desired, Decisions[1].Desired) : 0.0f));
+	}
+
+	// 6. Score debounce: dwell holds the old role, score margin holds, then a real deterioration switches to hold.
+	{
+		TArray<FCandidate> BaseCandidates;
+		EvaluateCandidates(StrongFar, CtxVis, NoClaims, BaseCandidates);
+		const FCandidate RecVis = PickBestCandidate(BaseCandidates);
+		FDebounceMemory Memory;
+		ERole OutRole = ERole::Standby;
+		FVector OutDesired = FVector::ZeroVector;
+		float OutScore = 0.0f;
+		const FDebounceParams Params;
+		const ESwitchResult R0 = ApplyDecisionDebounce(Memory, RecVis, RecVis.Score, 0.0f, Params, OutRole, OutDesired, OutScore);
+		const bool bInitialFlank = R0 == ESwitchResult::Initial && OutRole == ERole::Flank;
+		TArray<FCandidate> LostCandidates;
+		EvaluateCandidates(StrongFar, CtxEmpty, NoClaims, LostCandidates);
+		const FCandidate RecLost = PickBestCandidate(LostCandidates);
+		const FCandidate* CurrentAfterLoss = FindMatchingCandidate(LostCandidates, ERole::Flank, OutDesired);
+		const float FlankScoreNow = CurrentAfterLoss ? CurrentAfterLoss->Score : 0.0f;
+		const ESwitchResult R1 = ApplyDecisionDebounce(Memory, RecLost, FlankScoreNow, 0.7f, Params, OutRole, OutDesired, OutScore);
+		const bool bDwellHeld = R1 == ESwitchResult::KeepDebounce && OutRole == ERole::Flank;
+		FDebounceParams StrictParams;
+		StrictParams.SwitchMargin = 20.0f;
+		const ESwitchResult R2 = ApplyDecisionDebounce(Memory, RecLost, FlankScoreNow, 2.0f, StrictParams, OutRole, OutDesired, OutScore);
+		const bool bMarginHeld = R2 == ESwitchResult::KeepDebounce && OutRole == ERole::Flank;
+		const ESwitchResult R3 = ApplyDecisionDebounce(Memory, RecLost, FlankScoreNow, 2.0f, Params, OutRole, OutDesired, OutScore);
+		const bool bSwitched = R3 == ESwitchResult::Switch && OutRole == ERole::Hold;
+		Expect(TEXT("score_debounce_and_reassign"), bInitialFlank && bDwellHeld && bMarginHeld && bSwitched,
+			FString::Printf(TEXT("initial=%s dwell=%s margin=%s switch=%s lostBest=%s(%0.1f) flankNow=%.1f"),
+				SwitchResultName(R0), SwitchResultName(R1), SwitchResultName(R2), SwitchResultName(R3),
+				RoleName(RecLost.Role), RecLost.Score, FlankScoreNow));
+	}
+
+	// 7. Failure avoidance: real NoPath cooldown excludes the failed neighborhood, expires, stays bounded, and releases/standbys after a bounded run.
+	{
+		TArray<FP9SquadFailureRecord> Records;
+		const FVector FailedDest(-1053.0, -2170.0, 0.0);
+		AddFailureRecord(Records, FailedDest, 10.0f);
+		const bool bNearExcluded = IsFailureExcluded(Records, FailedDest);
+		const bool bNeighborExcluded = IsFailureExcluded(Records, FailedDest + FVector(400.0, 0.0, 0.0));
+		const bool bNextRingOpen = !IsFailureExcluded(Records, FailedDest + FVector(840.0, 0.0, 0.0));
+		for (int32 Index = 1; Index <= 10; ++Index)
+		{
+			AddFailureRecord(Records, FVector(-1053.0 + Index * 2000.0, -2170.0, 0.0), 10.0f);
+		}
+		const bool bBounded = Records.Num() <= MaxFailureRecords;
+		PruneFailureRecords(Records, 10.0f + FailureCooldownSeconds + 0.5f);
+		const bool bExpiredOpen = Records.Num() == 0;
+		const FFailureDecision F1 = PlanFailureResponse(1);
+		const FFailureDecision F2 = PlanFailureResponse(MaxConsecutiveFailures - 1);
+		const FFailureDecision F3 = PlanFailureResponse(MaxConsecutiveFailures);
+		const bool bBoundedFailures = F1.bReleaseClaim && !F1.bStandby && F1.bRouteInvalid
+			&& FMath::IsNearlyEqual(F1.BackoffSeconds, RetryBackoffSeconds, 0.01f)
+			&& F2.bReleaseClaim && !F2.bStandby
+			&& F3.bReleaseClaim && F3.bStandby && F3.BackoffSeconds > F2.BackoffSeconds;
+		Expect(TEXT("failure_cooldown_and_bounded_standby"), bNearExcluded && bNeighborExcluded && bNextRingOpen && bBounded && bExpiredOpen && bBoundedFailures,
+			FString::Printf(TEXT("near=%d neighbor=%d ring3Open=%d recordsBounded=%d expiredOpen=%d f1=(release=%d standby=%d backoff=%.1f) f3=(release=%d standby=%d backoff=%.1f)"),
+				bNearExcluded ? 1 : 0, bNeighborExcluded ? 1 : 0, bNextRingOpen ? 1 : 0, bBounded ? 1 : 0, bExpiredOpen ? 1 : 0,
+				F1.bReleaseClaim ? 1 : 0, F1.bStandby ? 1 : 0, F1.BackoffSeconds, F3.bReleaseClaim ? 1 : 0, F3.bStandby ? 1 : 0, F3.BackoffSeconds));
+	}
+
+	// 8. Same-role side switch debounce: marginal gain holds the old side, significant gain or failed route switches.
+	{
+		const FDebounceParams Params;
+		FCandidate SideA;
+		SideA.Role = ERole::Flank; SideA.Side = -1; SideA.Score = 50.0f; SideA.Desired = FVector(0.0, -1000.0, 0.0);
+		FCandidate SideB;
+		SideB.Role = ERole::Flank; SideB.Side = 1; SideB.Score = 50.0f; SideB.Desired = FVector(0.0, 1000.0, 0.0);
+		FDebounceMemory Mem;
+		ERole OutRole = ERole::Standby;
+		FVector OutDesired = FVector::ZeroVector;
+		float OutScore = 0.0f;
+		ApplyDecisionDebounce(Mem, SideA, SideA.Score, 0.0f, Params, OutRole, OutDesired, OutScore);
+		FCandidate SmallGain = SideB;
+		SmallGain.Score = SideA.Score + SideSwitchScoreMargin - 2.0f;
+		const ESwitchResult RSmall = ApplyDecisionDebounce(Mem, SmallGain, SideA.Score, 2.0f, Params, OutRole, OutDesired, OutScore);
+		const bool bSmallHeld = RSmall == ESwitchResult::KeepDebounce && OutRole == ERole::Flank
+			&& FVector::Dist2D(OutDesired, SideA.Desired) <= 1.0f;
+		FCandidate BigGain = SideB;
+		BigGain.Score = SideA.Score + SideSwitchScoreMargin + 2.0f;
+		const ESwitchResult RBig = ApplyDecisionDebounce(Mem, BigGain, SideA.Score, 2.5f, Params, OutRole, OutDesired, OutScore);
+		const bool bBigSwitched = RBig == ESwitchResult::Switch && OutRole == ERole::Flank
+			&& FVector::Dist2D(OutDesired, SideB.Desired) <= 1.0f;
+		FDebounceMemory MemInvalid;
+		ApplyDecisionDebounce(MemInvalid, SideA, SideA.Score, 0.0f, Params, OutRole, OutDesired, OutScore);
+		MemInvalid.bCurrentRouteInvalid = true;
+		FCandidate LowerGain = SideB;
+		LowerGain.Score = SideA.Score - 5.0f;
+		const ESwitchResult RInvalid = ApplyDecisionDebounce(MemInvalid, LowerGain, SideA.Score, 2.0f, Params, OutRole, OutDesired, OutScore);
+		const bool bInvalidSwitched = RInvalid == ESwitchResult::Switch && OutRole == ERole::Flank
+			&& FVector::Dist2D(OutDesired, SideB.Desired) <= 1.0f;
+		Expect(TEXT("side_switch_needs_margin_or_invalid_route"), bSmallHeld && bBigSwitched && bInvalidSwitched,
+			FString::Printf(TEXT("smallGain=%s bigGain=%s routeInvalid=%s"), SwitchResultName(RSmall), SwitchResultName(RBig), SwitchResultName(RInvalid)));
+	}
+
+	// 9. Arrival assertion helper: intermediate waypoint, far centroid and non-arrived result are never mission arrival.
+	{
+		const bool bWaypointFalse = !IsMissionArrival(true, FVector(0.0, 0.0, 0.0), FVector(0.0, 0.0, 0.0), 350.0f, true);
+		const bool bFarFalse = !IsMissionArrival(true, FVector(0.0, 0.0, 0.0), FVector(400.0, 0.0, 0.0), 350.0f, false);
+		const bool bNearTrue = IsMissionArrival(true, FVector(0.0, 0.0, 0.0), FVector(200.0, 0.0, 0.0), 350.0f, false);
+		const bool bResultFalse = !IsMissionArrival(false, FVector(0.0, 0.0, 0.0), FVector(0.0, 0.0, 0.0), 350.0f, false);
+		Expect(TEXT("arrival_requires_real_position_and_mission"), bWaypointFalse && bFarFalse && bNearTrue && bResultFalse,
+			FString::Printf(TEXT("waypointFaithful=%d farRejected=%d nearAccepted=%d resultRejected=%d"),
+				bWaypointFalse ? 1 : 0, bFarFalse ? 1 : 0, bNearTrue ? 1 : 0, bResultFalse ? 1 : 0));
+	}
+
+	const bool bAll = Passed == Total;
+	UKismetSystemLibrary::PrintString(World, FString::Printf(TEXT("[RTSP9TacticsProbe] %s %d/%d checks (pure autonomous decision core shared with live dispatch; live match untouched)"),
+		bAll ? TEXT("PASS") : TEXT("FAIL"), Passed, Total), true, true,
+		bAll ? FLinearColor(0.35f, 1.0f, 0.65f) : FLinearColor(1.0f, 0.25f, 0.2f), 10.0f, FName(TEXT("RTSP9TacticsProbe")));
+	if (!bAll)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[RTSP9TacticsProbe] FAIL %d/%d checks"), Passed, Total);
+	}
+}
+static FAutoConsoleCommandWithWorldAndArgs GRTSP9TacticsProbeCommand(
+	TEXT("RTS.P9TacticsProbe"),
+	TEXT("Read-only P9 autonomous tactics probe: pure decision/claim/debounce checks shared with live dispatch"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&RunRTSP9TacticsProbeCommand));
 #endif

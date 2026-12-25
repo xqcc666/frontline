@@ -50,6 +50,8 @@ private:
 	void OrderSelectedRetreat();
 	void OnHoldPositionPressed();
 	void OnGarrisonTogglePressed();
+	void OnSupplyReplacementPressed();
+	void OnSupplyReinforcementPressed();
 	void CycleFriendlySquad();
 	void FinalizeARelease();
 	void TryArmAttackMove();

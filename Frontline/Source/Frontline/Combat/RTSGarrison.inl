@@ -29,6 +29,11 @@ namespace RTSGarrison
 	constexpr float DoorDurationSeconds = 0.8f;
 	constexpr float DoorCloseDelaySeconds = 0.6f;
 	constexpr float DoorRequestTtlSeconds = 0.4f;
+
+	inline FName MakeDoorRequester(const TCHAR* Kind, FName GroupKey)
+	{
+		return FName(*FString::Printf(TEXT("%s_%s"), Kind, *GroupKey.ToString()));
+	}
 	// Threshold safety zone: any living unit whose body overlaps the doorway keeps it open.
 	// Nearest interior slot is 225 cm east of the door plane and closest spawn is 331 cm west, both outside the 190 cm half-depth.
 	constexpr float DoorSafeHalfDepth = 190.0f;
@@ -246,6 +251,94 @@ float URTSCombatSimulation::GetCampaignOutpostDoorAlpha() const
 	return Garrison.DoorAlpha;
 }
 
+ERTSDoorWaitType URTSCombatSimulation::GetGroupDoorWaitType(FName GroupKey) const
+{
+	if (Garrison.DoorCoverWait.Contains(GroupKey))
+	{
+		return ERTSDoorWaitType::Cover;
+	}
+	const FSquadState* Squad = FindSquad(GroupKey);
+	if (Squad && Squad->bRetreatDoorPending)
+	{
+		return ERTSDoorWaitType::Retreat;
+	}
+	return ERTSDoorWaitType::None;
+}
+
+bool URTSCombatSimulation::HasAliveMemberInsideCampaignOutpost(FName GroupKey) const
+{
+	if (!Garrison.bEnabled || GroupKey.IsNone())
+	{
+		return false;
+	}
+	for (const FUnit& Unit : Units)
+	{
+		if (!Unit.bAlive || Unit.GroupKey != GroupKey || IsArmoredVehicleUnit(Unit))
+		{
+			continue;
+		}
+		const ARTSSelectionMember* Actor = Unit.Actor.Get();
+		if (Actor && !Actor->IsActorBeingDestroyed() && !Actor->IsArmoredVehicle() && IsPointInsideCampaignOutpost(Actor->GetActorLocation()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool URTSCombatSimulation::HasOtherAliveMemberInsideCampaignOutpost(FName GroupKey) const
+{
+	if (!Garrison.bEnabled || GroupKey.IsNone())
+	{
+		return false;
+	}
+	for (const FUnit& Unit : Units)
+	{
+		if (!Unit.bAlive || Unit.GroupKey == GroupKey || IsArmoredVehicleUnit(Unit))
+		{
+			continue;
+		}
+		const ARTSSelectionMember* Actor = Unit.Actor.Get();
+		if (Actor && !Actor->IsActorBeingDestroyed() && !Actor->IsArmoredVehicle() && IsPointInsideCampaignOutpost(Actor->GetActorLocation()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void URTSCombatSimulation::CancelCoverDoorWait(FName GroupKey, const TCHAR* Reason)
+{
+	if (Garrison.DoorCoverWait.Remove(GroupKey) > 0)
+	{
+		UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=cancel group=%s reason=%s t=%.2f"),
+			*GroupKey.ToString(), Reason ? Reason : TEXT("unknown"), ElapsedSeconds);
+	}
+}
+
+void URTSCombatSimulation::CancelRetreatDoorWait(FSquadState& Squad, const TCHAR* Reason)
+{
+	if (!Squad.bRetreatDoorPending)
+	{
+		return;
+	}
+	Squad.bRetreatDoorPending = false;
+	if (Squad.Faction == ERTSCombatFaction::Friendly)
+	{
+		UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Retreat phase=cancel group=%s reason=%s t=%.2f"),
+			*Squad.GroupKey.ToString(), Reason ? Reason : TEXT("unknown"), ElapsedSeconds);
+	}
+}
+
+void URTSCombatSimulation::CancelGroupDoorWaits(FName GroupKey, const TCHAR* Reason)
+{
+	CancelCoverDoorWait(GroupKey, Reason);
+	if (FSquadState* Squad = FindSquad(GroupKey))
+	{
+		CancelRetreatDoorWait(*Squad, Reason);
+	}
+}
+
 void URTSCombatSimulation::SyncCampaignOutpostFog()
 {
 	if (!FogState.IsActive() || !Garrison.bEnabled)
@@ -335,7 +428,7 @@ void URTSCombatSimulation::UpdateCampaignOutpostDoor(float DeltaTime, bool bAdva
 			ARTSGameMode::ApplyCampaignOutpostDoor(DoorActor, Garrison.DoorAlpha);
 			Garrison.bDoorFogSynced = false;
 			const FVector Door = RTSGarrison::MakeDoorLocation();
-			UE_LOG(LogTemp, Warning, TEXT("[P6Door] state=%s alpha=%.2f actor=bound door=(%.0f,%.0f) halfClear=%.0f duration=%.2fs"),
+			UE_LOG(LogTemp, Display, TEXT("[P6Door] state=%s alpha=%.2f actor=bound door=(%.0f,%.0f) halfClear=%.0f duration=%.2fs"),
 				RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, Door.X, Door.Y, RTSGarrison::DoorHalfClear, RTSGarrison::DoorDurationSeconds);
 		}
 	}
@@ -372,7 +465,7 @@ void URTSCombatSimulation::UpdateCampaignOutpostDoor(float DeltaTime, bool bAdva
 			continue;
 		}
 		const ARTSSelectionMember* UnitActor = Unit.Actor.Get();
-		if (!UnitActor || UnitActor->IsActorBeingDestroyed())
+		if (!UnitActor || UnitActor->IsActorBeingDestroyed() || UnitActor->IsArmoredVehicle())
 		{
 			continue;
 		}
@@ -428,7 +521,7 @@ void URTSCombatSimulation::UpdateCampaignOutpostDoor(float DeltaTime, bool bAdva
 	if (NewPhase != Garrison.DoorPhase)
 	{
 		Garrison.DoorPhase = NewPhase;
-		UE_LOG(LogTemp, Warning, TEXT("[P6Door] state=%s alpha=%.2f t=%.2f requests=%d safeZone=%d hold=%.2f"),
+		UE_LOG(LogTemp, Display, TEXT("[P6Door] state=%s alpha=%.2f t=%.2f requests=%d safeZone=%d hold=%.2f"),
 			RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds,
 			Garrison.DoorRequests.Num(), bSafeOccupied ? 1 : 0, Garrison.DoorHoldSeconds);
 	}
@@ -459,7 +552,7 @@ void URTSCombatSimulation::UpdateCampaignOutpostDoor(float DeltaTime, bool bAdva
 			continue;
 		}
 		const ARTSSelectionMember* UnitActor = Unit.Actor.Get();
-		if (!UnitActor || UnitActor->IsActorBeingDestroyed())
+		if (!UnitActor || UnitActor->IsActorBeingDestroyed() || UnitActor->IsArmoredVehicle())
 		{
 			Garrison.DoorUnitPrevLocations.Remove(Unit.UnitKey);
 			continue;
@@ -475,15 +568,32 @@ void URTSCombatSimulation::UpdateCampaignOutpostDoor(float DeltaTime, bool bAdva
 		const bool bNowWest = Loc.X < Door.X;
 		if (bPrevWest != bNowWest)
 		{
-			const bool bEntering = bPrevWest && !bNowWest;
-			if (bEntering) { ++Garrison.DoorCrossingsIn; }
-			else { ++Garrison.DoorCrossingsOut; }
-			const bool bYInGap = FMath::Abs(Loc.Y - Door.Y) <= RTSGarrison::DoorHalfClear;
-			const bool bClipRisk = !bYInGap || Garrison.DoorAlpha < 0.999f;
-			UE_LOG(LogTemp, Warning, TEXT("[P6Door] crossing unit=%s group=%s loc=(%.0f,%.0f,%.0f) dir=%s doorState=%s alpha=%.2f yInGap=%d clipRisk=%d in=%d out=%d"),
-				*Unit.UnitKey.ToString(), *Unit.GroupKey.ToString(), Loc.X, Loc.Y, Loc.Z,
-				bEntering ? TEXT("In") : TEXT("Out"), RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha,
-				bYInGap ? 1 : 0, bClipRisk ? 1 : 0, Garrison.DoorCrossingsIn, Garrison.DoorCrossingsOut);
+			// Real door-plane intersection from the last and current positions filters out exterior walk-around crossings.
+			const double SegmentDeltaX = Loc.X - Prev->X;
+			const double PlaneT = FMath::Abs(SegmentDeltaX) > 1.0e-6 ? (Door.X - Prev->X) / SegmentDeltaX : 0.0;
+			const FVector PlaneCross(Door.X, Prev->Y + (Loc.Y - Prev->Y) * PlaneT, Prev->Z + (Loc.Z - Prev->Z) * PlaneT);
+			if (FMath::Abs(PlaneCross.Y - Garrison.Center.Y) <= Garrison.HalfHeight)
+			{
+				const bool bEntering = bPrevWest && !bNowWest;
+				if (bEntering) { ++Garrison.DoorCrossingsIn; }
+				else { ++Garrison.DoorCrossingsOut; }
+				const bool bYInGap = FMath::Abs(PlaneCross.Y - Door.Y) <= RTSGarrison::DoorHalfClear;
+				const bool bClipRisk = !bYInGap || Garrison.DoorAlpha < 0.999f;
+				if (bClipRisk)
+				{
+					UE_LOG(LogTemp, Warning, TEXT("[P6Door] crossing unit=%s group=%s loc=(%.0f,%.0f,%.0f) dir=%s doorState=%s alpha=%.2f yInGap=%d clipRisk=%d in=%d out=%d"),
+						*Unit.UnitKey.ToString(), *Unit.GroupKey.ToString(), PlaneCross.X, PlaneCross.Y, PlaneCross.Z,
+						bEntering ? TEXT("In") : TEXT("Out"), RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha,
+						bYInGap ? 1 : 0, bClipRisk ? 1 : 0, Garrison.DoorCrossingsIn, Garrison.DoorCrossingsOut);
+				}
+				else
+				{
+					UE_LOG(LogTemp, Display, TEXT("[P6Door] crossing unit=%s group=%s loc=(%.0f,%.0f,%.0f) dir=%s doorState=%s alpha=%.2f yInGap=%d clipRisk=%d in=%d out=%d"),
+						*Unit.UnitKey.ToString(), *Unit.GroupKey.ToString(), PlaneCross.X, PlaneCross.Y, PlaneCross.Z,
+						bEntering ? TEXT("In") : TEXT("Out"), RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha,
+						bYInGap ? 1 : 0, bClipRisk ? 1 : 0, Garrison.DoorCrossingsIn, Garrison.DoorCrossingsOut);
+				}
+			}
 		}
 		*Prev = Loc;
 	}
@@ -494,7 +604,7 @@ ERTSGarrisonRequestResult URTSCombatSimulation::ValidateGarrisonEnterOrder(FName
 	UWorld* World = GetWorld();
 	const FSquadState* Squad = FindSquad(GroupKey);
 	const bool bFriendly = Squad && Squad->Faction == ERTSCombatFaction::Friendly;
-	const bool bRetreating = Squad && (Squad->bRetreating || Squad->RetreatPhase != ERTSCombatRetreatPhase::None);
+	const bool bRetreating = Squad && (Squad->bRetreating || Squad->RetreatPhase != ERTSCombatRetreatPhase::None || Squad->bRetreatDoorPending);
 	bool bMovementRetreating = false;
 	if (World)
 	{
@@ -504,7 +614,8 @@ ERTSGarrisonRequestResult URTSCombatSimulation::ValidateGarrisonEnterOrder(FName
 		}
 	}
 	const bool bOwnActive = !Garrison.ReservedGroup.IsNone() && Garrison.ReservedGroup == GroupKey;
-	const bool bOtherActive = !Garrison.ReservedGroup.IsNone() && Garrison.ReservedGroup != GroupKey;
+	const bool bOtherActive = (!Garrison.ReservedGroup.IsNone() && Garrison.ReservedGroup != GroupKey)
+		|| HasOtherAliveMemberInsideCampaignOutpost(GroupKey);
 	const bool bDestinationValid = !Destination.ContainsNaN()
 		&& FVector::DistSquared2D(Destination, Garrison.Center) <= FMath::Square(RTSGarrison::DestinationTolerance)
 		&& FMath::Abs(Destination.Z - Garrison.Center.Z) <= RTSGarrison::DestinationTolerance;
@@ -512,7 +623,7 @@ ERTSGarrisonRequestResult URTSCombatSimulation::ValidateGarrisonEnterOrder(FName
 	const bool bPaused = World ? World->IsPaused() : true;
 	const bool bTerminal = !bScenarioStarted || Outcome != ERTSCombatOutcome::Ongoing;
 	return RTSGarrison::EvaluateRequest(bEnabled, bPaused, IsCampaignBriefingFrozen(), bTerminal,
-		bFriendly, bRetreating || bMovementRetreating, CountAliveInSquad(GroupKey),
+		bFriendly, bRetreating || bMovementRetreating, CountAliveInfantryInGroup(GroupKey),
 		bOwnActive, bOtherActive, bDestinationValid);
 }
 
@@ -526,8 +637,12 @@ bool URTSCombatSimulation::BeginGarrisonEnter(FName GroupKey)
 	{
 		return false;
 	}
+	if (HasOtherAliveMemberInsideCampaignOutpost(GroupKey))
+	{
+		return false;
+	}
 	const FSquadState* Squad = FindSquad(GroupKey);
-	if (!Squad || Squad->Faction != ERTSCombatFaction::Friendly || CountAliveInSquad(GroupKey) <= 0)
+	if (!Squad || Squad->Faction != ERTSCombatFaction::Friendly || CountAliveInfantryInGroup(GroupKey) <= 0)
 	{
 		return false;
 	}
@@ -539,7 +654,8 @@ bool URTSCombatSimulation::BeginGarrisonEnter(FName GroupKey)
 	Garrison.SlotUnitKeys.Init(NAME_None, Garrison.SlotLocations.Num());
 	Garrison.bFriendlyPresent = false;
 	Garrison.bContested = false;
-	// Entering succeeds: the old cover reservation is released so cover never stacks.
+	// Entering succeeds: any door-gated C/R wait is superseded; the old cover reservation is released so cover never stacks.
+	CancelGroupDoorWaits(GroupKey, TEXT("garrison_enter"));
 	ReleaseGroupCover(GroupKey, TEXT("garrison enter"));
 	UE_LOG(LogTemp, Display, TEXT("[RTSGarrison] enter_start group=%s center=(%.0f,%.0f,%.0f) slots=%d"),
 		*GroupKey.ToString(), Garrison.Center.X, Garrison.Center.Y, Garrison.Center.Z, Garrison.SlotLocations.Num());
@@ -550,6 +666,10 @@ bool URTSCombatSimulation::ReserveGarrisonSlots(FName GroupKey, const TArray<FNa
 {
 	OutSlotLocations.Reset();
 	if (!Garrison.bEnabled || Garrison.ReservedGroup != GroupKey || (!Garrison.bEntering && !Garrison.bGarrisoned))
+	{
+		return false;
+	}
+	if (HasOtherAliveMemberInsideCampaignOutpost(GroupKey))
 	{
 		return false;
 	}
@@ -571,7 +691,7 @@ bool URTSCombatSimulation::ReserveGarrisonSlots(FName GroupKey, const TArray<FNa
 		const FName UnitKey = MemberKeys[Index];
 		const int32 UnitIndex = FindUnitIndexByKey(UnitKey);
 		if (!Units.IsValidIndex(UnitIndex) || !Units[UnitIndex].bAlive || Units[UnitIndex].GroupKey != GroupKey
-			|| Units[UnitIndex].Faction != ERTSCombatFaction::Friendly)
+			|| Units[UnitIndex].Faction != ERTSCombatFaction::Friendly || IsArmoredVehicleUnit(Units[UnitIndex]))
 		{
 			return false;
 		}
@@ -651,6 +771,8 @@ void URTSCombatSimulation::NotifyGarrisonEnterFailed(FName GroupKey)
 
 void URTSCombatSimulation::NotifyGarrisonExternalOrder(FName GroupKey)
 {
+	// Any accepted replacement/stop order cancels door-gated C/R waits so they cannot fire later.
+	CancelGroupDoorWaits(GroupKey, TEXT("external_order"));
 	if (!Garrison.bEnabled || Garrison.ReservedGroup != GroupKey)
 	{
 		return;
@@ -702,6 +824,11 @@ void URTSCombatSimulation::ReleaseGarrisonForTerminal()
 	Garrison.CapturingSide = ERTSCaptureOwner::None;
 	Garrison.CaptureProgressSeconds = 0.0f;
 	// Terminal freeze: drop pending open requests; the door keeps its current alpha and stops animating.
+	if (!Garrison.DoorCoverWait.IsEmpty())
+	{
+		UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=cancel reason=terminal waiting=%d t=%.2f"), Garrison.DoorCoverWait.Num(), ElapsedSeconds);
+	}
+	Garrison.DoorCoverWait.Reset();
 	Garrison.DoorRequests.Reset();
 	Garrison.DoorHoldSeconds = 0.0f;
 }
@@ -755,7 +882,7 @@ bool URTSCombatSimulation::IsGarrisonUnitAtSlotNow(FName UnitKey, int32 SlotInde
 		return false;
 	}
 	const int32 UnitIndex = FindUnitIndexByKey(UnitKey);
-	if (!Units.IsValidIndex(UnitIndex) || !Units[UnitIndex].bAlive)
+	if (!Units.IsValidIndex(UnitIndex) || !Units[UnitIndex].bAlive || IsArmoredVehicleUnit(Units[UnitIndex]))
 	{
 		return false;
 	}
@@ -808,6 +935,105 @@ void URTSCombatSimulation::UpdateGarrisonStates(float Dt)
 	}
 	UWorld* World = GetWorld();
 	URTSSquadMovementSubsystem* Movement = World ? World->GetSubsystem<URTSSquadMovementSubsystem>() : nullptr;
+	// P6 pending indoor C orders: track the exact leave Move sequence. Execute the original cover assignment once
+	// only after that Move arrives, nobody remains physically inside, and no replacement or queued successor exists.
+	if (!Garrison.DoorCoverWait.IsEmpty())
+	{
+		TArray<FName> WaitingGroups;
+		Garrison.DoorCoverWait.GetKeys(WaitingGroups);
+		WaitingGroups.Sort(FNameLexicalLess());
+		for (const FName GroupKey : WaitingGroups)
+		{
+			const FGarrisonCoverWait* WaitPtr = Garrison.DoorCoverWait.Find(GroupKey);
+			if (!WaitPtr)
+			{
+				continue;
+			}
+			const FName PreferredSegmentId = WaitPtr->PreferredSegmentId;
+			const uint64 LeaveSequence = WaitPtr->LeaveSequence;
+			const FSquadState* Squad = FindSquad(GroupKey);
+			if (!Squad || CountAliveInSquad(GroupKey) <= 0)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("no_members"));
+				continue;
+			}
+			if (Squad->bRetreatDoorPending || Squad->bRetreating || (Movement && Movement->IsRetreating(GroupKey)))
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("retreat"));
+				continue;
+			}
+			if (!Movement)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("no_movement"));
+				continue;
+			}
+			FRTSSquadQueueSnapshot Queue;
+			if (!Movement->TryGetQueueSnapshot(GroupKey, Queue) || !Queue.bValid)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("no_group"));
+				continue;
+			}
+			if (!Queue.Pending.IsEmpty())
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("queued_successor"));
+				continue;
+			}
+			const bool bInside = IsCampaignOutpostDoorActive() && HasAliveMemberInsideCampaignOutpost(GroupKey);
+			if (Queue.bHasActive)
+			{
+				if (Queue.Active.Sequence != LeaveSequence)
+				{
+					CancelCoverDoorWait(GroupKey, TEXT("replaced"));
+					continue;
+				}
+				if (bInside)
+				{
+					RequestCampaignOutpostDoor(RTSGarrison::MakeDoorRequester(TEXT("Cover"), GroupKey));
+				}
+				continue;
+			}
+			ERTSSquadOrderResult LeaveResult = ERTSSquadOrderResult::StaleSequence;
+			bool bFoundLeaveResult = false;
+			const TArray<FRTSSquadFeedback> Feedback = Movement->GetRecentFeedback();
+			for (int32 Index = Feedback.Num() - 1; Index >= 0; --Index)
+			{
+				const FRTSSquadFeedback& Entry = Feedback[Index];
+				if (Entry.Group != GroupKey || Entry.Sequence != LeaveSequence)
+				{
+					continue;
+				}
+				if (Entry.Result == ERTSSquadOrderResult::Accepted || Entry.Result == ERTSSquadOrderResult::Queued
+					|| Entry.Result == ERTSSquadOrderResult::Protected)
+				{
+					continue;
+				}
+				LeaveResult = Entry.Result;
+				bFoundLeaveResult = true;
+				break;
+			}
+			if (!bFoundLeaveResult)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("leave_missing"));
+				continue;
+			}
+			if (LeaveResult != ERTSSquadOrderResult::Arrived)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("leave_failed"));
+				continue;
+			}
+			if (bInside)
+			{
+				CancelCoverDoorWait(GroupKey, TEXT("still_inside"));
+				continue;
+			}
+			Garrison.DoorCoverWait.Remove(GroupKey);
+			const bool bAssigned = AssignCoverForGroupInternal(GroupKey, PreferredSegmentId, false);
+			UE_LOG(LogTemp, Display, TEXT("[P6DoorOrder] kind=Cover phase=proceed group=%s preferred=%s seq=%llu assigned=%d inside=%d door=%s alpha=%.2f t=%.2f"),
+				*GroupKey.ToString(), PreferredSegmentId.IsNone() ? TEXT("auto") : *PreferredSegmentId.ToString(),
+				static_cast<unsigned long long>(LeaveSequence), bAssigned ? 1 : 0,
+				bInside ? 1 : 0, RTSGarrison::DoorPhaseLabel(Garrison.DoorPhase), Garrison.DoorAlpha, ElapsedSeconds);
+		}
+	}
 	if (!Garrison.ReservedGroup.IsNone())
 	{
 		TMap<FName, FRTSSquadMemberState> MemberStates;
@@ -833,7 +1059,8 @@ void URTSCombatSimulation::UpdateGarrisonStates(float Dt)
 			const FVector& SlotLocation = Garrison.SlotLocations[SlotIndex];
 			const int32 UnitIndex = FindUnitIndexByKey(UnitKey);
 			if (!Units.IsValidIndex(UnitIndex) || !Units[UnitIndex].bAlive
-				|| Units[UnitIndex].GroupKey != Garrison.ReservedGroup || Units[UnitIndex].Faction != ERTSCombatFaction::Friendly)
+				|| Units[UnitIndex].GroupKey != Garrison.ReservedGroup || Units[UnitIndex].Faction != ERTSCombatFaction::Friendly
+				|| IsArmoredVehicleUnit(Units[UnitIndex]))
 			{
 				DetachGarrisonUnit(UnitKey);
 				continue;
@@ -887,7 +1114,7 @@ void URTSCombatSimulation::UpdateGarrisonStates(float Dt)
 	bool bEnemyPresent = false;
 	for (const FUnit& Unit : Units)
 	{
-		if (!Unit.bAlive || Unit.Faction != ERTSCombatFaction::Enemy || IsSquadExcludedFromCapture(Unit.GroupKey))
+		if (!Unit.bAlive || Unit.Faction != ERTSCombatFaction::Enemy || IsSquadExcludedFromCapture(Unit.GroupKey) || IsArmoredVehicleUnit(Unit))
 		{
 			continue;
 		}
@@ -955,16 +1182,18 @@ bool URTSCombatSimulation::ToggleGarrison(FName GroupKey, FString& OutNotice)
 		OutNotice = TEXT("仅蓝方队伍可进驻前哨站");
 		return false;
 	}
-	if (Squad->bRetreating || Squad->RetreatPhase != ERTSCombatRetreatPhase::None || Movement->IsRetreating(GroupKey))
+	if (Squad->bRetreating || Squad->RetreatPhase != ERTSCombatRetreatPhase::None || Squad->bRetreatDoorPending || Movement->IsRetreating(GroupKey))
 	{
 		OutNotice = TEXT("队伍正在撤退 · 无法进驻或撤离");
 		return false;
 	}
-	if (CountAliveInSquad(GroupKey) <= 0)
+	if (CountAliveInfantryInGroup(GroupKey) <= 0)
 	{
-		OutNotice = TEXT("队伍已无存活成员");
+		OutNotice = TEXT("队伍已无存活步兵（车辆不能进驻前哨站）");
 		return false;
 	}
+	// B supersedes a waiting C order even when the leave/enter order itself is later rejected.
+	CancelCoverDoorWait(GroupKey, TEXT("garrison_toggle"));
 	const bool bOwnReserved = Garrison.ReservedGroup == GroupKey;
 	if (bOwnReserved)
 	{
@@ -1056,6 +1285,7 @@ FRTSGarrisonSnapshot URTSCombatSimulation::GetGarrisonSnapshot() const
 				Slot.UnitKey = UnitKey;
 				const int32 UnitIndex = FindUnitIndexByKey(UnitKey);
 				const bool bAliveFriendly = Units.IsValidIndex(UnitIndex) && Units[UnitIndex].bAlive
+					&& !IsArmoredVehicleUnit(Units[UnitIndex])
 					&& Units[UnitIndex].Faction == ERTSCombatFaction::Friendly && Units[UnitIndex].GroupKey == Garrison.ReservedGroup;
 				Slot.bUnitArrived = bAliveFriendly && IsGarrisonUnitAtSlotNow(UnitKey, SlotIndex);
 				Slot.bProtected = Slot.bUnitArrived;

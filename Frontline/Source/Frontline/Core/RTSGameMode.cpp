@@ -9,6 +9,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
@@ -16,8 +17,22 @@
 #include "../Selection/RTSSelectionMember.h"
 #include "../Player/RTSCameraPawn.h"
 #include "../Player/RTSPlayerController.h"
+#include "../Squads/RTSSquadMovementSubsystem.h"
+#include "../Vehicles/RTSVehicleLab.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRTSEntry, Log, All);
+
+static TAutoConsoleVariable<int32> CVarRTSP8Combat(
+	TEXT("RTS.P8Combat"),
+	1,
+	TEXT("P8 first-mission units in Test_Combat: 1 = add G5 anti-armor squad, friendly G6 armored car and enemy G7 armored car alongside the original G1-G3 (23 units); 0 = original 18 units only (sampled at round start)."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarRTSP9Squads(
+	TEXT("RTS.P9Squads"),
+	1,
+	TEXT("P9 enemy standard infantry squads G8 (west) and G9 (north) in Test_Combat campaign mode (RTS.Capture=2, RTS.P8Combat=1): 1 = add 6 red infantry (29 units total); 0 = keep the original 23 units (sampled at round start)."),
+	ECVF_Default);
 
 namespace
 {
@@ -40,6 +55,15 @@ namespace
 	const FName CombatGroupG1(TEXT("P02_Combat_G1"));
 	const FName CombatGroupG2(TEXT("P02_Combat_G2"));
 	const FName CombatGroupG3(TEXT("P02_Combat_G3"));
+	const FName CombatGroupG5(TEXT("P02_Combat_G5"));
+	const FName CombatGroupG6(TEXT("P02_Combat_G6"));
+	const FName CombatGroupG7(TEXT("P02_Combat_G7"));
+	const FName CombatGroupG8(TEXT("P02_Combat_G8"));
+	const FName CombatGroupG9(TEXT("P02_Combat_G9"));
+	const FLinearColor P8FriendlyBlue(0.04f, 0.43f, 1.0f);
+	const FLinearColor P8VehicleFriendlyBlue(0.03f, 0.36f, 0.95f);
+	const FLinearColor P8VehicleEnemyRed(1.0f, 0.10f, 0.06f);
+	const FLinearColor P9EnemyRed(1.0f, 0.10f, 0.06f);
 
 	const TCHAR* OutcomeLabel(ERTSCombatOutcome Outcome)
 	{
@@ -890,6 +914,262 @@ void ARTSGameMode::SpawnCombatScenario()
 	if (!bSpawnPass)
 	{
 		UE_LOG(LogRTSEntry, Error, TEXT("%s"), *SpawnReport);
+	}
+
+	if (CVarRTSP8Combat.GetValueOnGameThread() != 0)
+	{
+		URTSSquadMovementSubsystem* Movement = World->GetSubsystem<URTSSquadMovementSubsystem>();
+		const FCollisionObjectQueryParams P8WorldStaticQuery(ECC_WorldStatic);
+		const FVector2D P8SearchOffsets[] =
+		{
+			FVector2D(0.0, 0.0), FVector2D(-140.0, 0.0), FVector2D(-280.0, 0.0), FVector2D(140.0, 0.0),
+			FVector2D(0.0, 140.0), FVector2D(0.0, -140.0), FVector2D(-140.0, 140.0), FVector2D(-140.0, -140.0),
+			FVector2D(280.0, 0.0), FVector2D(0.0, 280.0), FVector2D(0.0, -280.0)
+		};
+		const auto PointToOrientedHull = [](const FVector& Point, const FVector& HullCenter, float HullYawDeg) -> double
+		{
+			const FVector2D Local = FVector2D(Point.X - HullCenter.X, Point.Y - HullCenter.Y).GetRotated(-HullYawDeg);
+			const double CX = FMath::Clamp(Local.X, -static_cast<double>(ARTSVehicleLabVehicle::HullHalfLength), static_cast<double>(ARTSVehicleLabVehicle::HullHalfLength));
+			const double CY = FMath::Clamp(Local.Y, -static_cast<double>(ARTSVehicleLabVehicle::HullHalfWidth), static_cast<double>(ARTSVehicleLabVehicle::HullHalfWidth));
+			return FVector2D(Local.X - CX, Local.Y - CY).Size();
+		};
+		const auto FindP8Slot = [&](const FVector2D& BaseXY, float Yaw, bool bVehicle, FVector& OutLocation) -> bool
+		{
+			const FQuat YawQuat(FRotator(0.0f, Yaw, 0.0f));
+			for (const FVector2D& Offset : P8SearchOffsets)
+			{
+				const FVector XY(BaseXY.X + Offset.X, BaseXY.Y + Offset.Y, 0.0);
+				FHitResult Ground;
+				if (!World->LineTraceSingleByObjectType(Ground, XY + FVector(0, 0, 4000), XY - FVector(0, 0, 4000), P8WorldStaticQuery, GroundQuery))
+				{
+					continue;
+				}
+				if (Ground.ImpactPoint.Z > 20.0 || Ground.ImpactPoint.Z < -50.0)
+				{
+					continue;
+				}
+				const FVector Candidate = Ground.ImpactPoint + FVector(0, 0, 4);
+				if (bVehicle)
+				{
+					if (World->OverlapAnyTestByObjectType(Candidate + FVector(0, 0, 110), YawQuat, P8WorldStaticQuery,
+						FCollisionShape::MakeBox(FVector(ARTSVehicleLabVehicle::HullHalfLength + 8.0f, ARTSVehicleLabVehicle::HullHalfWidth + 8.0f, 95.0f)), OverlapQuery))
+					{
+						continue;
+					}
+				}
+				else if (World->OverlapAnyTestByObjectType(Candidate + FVector(0, 0, 180), FQuat::Identity, P8WorldStaticQuery, FCollisionShape::MakeSphere(170.0f), OverlapQuery))
+				{
+					continue;
+				}
+				bool bSpacingOk = true;
+				for (const FVector& Placed : PlacedPositions)
+				{
+					const double Dist = bVehicle ? PointToOrientedHull(Placed, Candidate, Yaw) : FVector::Dist2D(Placed, Candidate);
+					if (Dist < 290.0)
+					{
+						bSpacingOk = false;
+						break;
+					}
+				}
+				if (!bSpacingOk)
+				{
+					continue;
+				}
+				OutLocation = Candidate;
+				return true;
+			}
+			return false;
+		};
+		int32 P8SpawnedCount = 0;
+		int32 P8FailedCount = 0;
+		const auto LogP8Combat = [World](const FString& Line, bool bError)
+		{
+			UKismetSystemLibrary::PrintString(World, Line, false, true, bError ? FLinearColor(1.0f, 0.25f, 0.2f) : FLinearColor(0.35f, 0.8f, 1.0f), 8.0f, FName(TEXT("P8Combat")));
+			UE_LOG(LogRTSEntry, Display, TEXT("%s"), *Line);
+			if (bError)
+			{
+				UE_LOG(LogRTSEntry, Error, TEXT("%s"), *Line);
+			}
+		};
+		const auto SpawnP8Member = [&](FName GroupKey, FName MemberKey, const FVector& Loc, float Yaw, ERTSCombatFaction Faction, const FLinearColor& Color, ERTSCombatMemberRole InRole, const TCHAR* RoleLabel)
+		{
+			const FTransform Pose(FRotator(0.0f, Yaw, 0.0f), Loc);
+			ARTSSelectionMember* Actor = World->SpawnActorDeferred<ARTSSelectionMember>(ARTSSelectionMember::StaticClass(), Pose,
+				nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+			if (Actor && Actor->InitializeCombatMember(MemberKey, GroupKey, Color, Faction, InRole))
+			{
+				Actor->FinishSpawning(Pose);
+				Simulation->RegisterCombatUnit(*Actor, MemberKey, GroupKey, Faction);
+				const bool bMoveRegistered = Movement ? Movement->RegisterMember(*Actor) : false;
+				PlacedPositions.Add(Loc);
+				++P8SpawnedCount;
+				LogP8Combat(FString::Printf(TEXT("[P8Combat] Spawn group=%s key=%s role=%s faction=%s loc=(%.0f,%.0f,%.0f) yaw=%.1f combatReg=1 moveReg=%d armored=%d antiArmor=%d hullYaw=%.1f turretYaw=%.1f muzzle=(%.0f,%.0f,%.0f)"),
+					*GroupKey.ToString(), *MemberKey.ToString(), RoleLabel, Faction == ERTSCombatFaction::Enemy ? TEXT("Enemy") : TEXT("Friendly"),
+					Loc.X, Loc.Y, Loc.Z, Yaw, bMoveRegistered ? 1 : 0, Actor->IsArmoredVehicle() ? 1 : 0, Actor->IsAntiArmorInfantry() ? 1 : 0,
+					Actor->GetHullYawWorld(), Actor->GetTurretYawWorld(), Actor->GetMuzzleWorldLocation().X, Actor->GetMuzzleWorldLocation().Y, Actor->GetMuzzleWorldLocation().Z), false);
+			}
+			else
+			{
+				if (Actor)
+				{
+					Actor->Destroy();
+				}
+				++P8FailedCount;
+				LogP8Combat(FString::Printf(TEXT("[P8Combat] Spawn FAIL group=%s key=%s role=%s loc=(%.0f,%.0f,%.0f)"),
+					*GroupKey.ToString(), *MemberKey.ToString(), RoleLabel, Loc.X, Loc.Y, Loc.Z), true);
+			}
+		};
+
+		// G5: 3 friendly blue anti-armor infantry, 320 cm lateral spacing, facing G7; inside the default camera view.
+		const float G5Yaw = -71.6f;
+		const FVector2D G5Center(-250.0, 850.0);
+		const FVector G5Forward = FRotator(0.0f, G5Yaw, 0.0f).Vector();
+		const FVector G5Right = FVector::CrossProduct(FVector::UpVector, G5Forward);
+		for (int32 Member = 0; Member < 3; ++Member)
+		{
+			const FVector2D BaseXY = G5Center + (Member - 1) * 320.0 * FVector2D(G5Right.X, G5Right.Y);
+			const FName MemberKey(*FString::Printf(TEXT("P02_G5_%02d"), Member + 1));
+			FVector Loc = FVector::ZeroVector;
+			if (!FindP8Slot(BaseXY, G5Yaw, false, Loc))
+			{
+				++P8FailedCount;
+				LogP8Combat(FString::Printf(TEXT("[P8Combat] Spawn FAIL group=%s key=%s role=AntiArmorInfantry base=(%.0f,%.0f) no clear slot"), *CombatGroupG5.ToString(), *MemberKey.ToString(), BaseXY.X, BaseXY.Y), true);
+				continue;
+			}
+			SpawnP8Member(CombatGroupG5, MemberKey, Loc, G5Yaw, ERTSCombatFaction::Friendly, P8FriendlyBlue, ERTSCombatMemberRole::AntiArmorInfantry, TEXT("AntiArmorInfantry"));
+		}
+
+		// G6: friendly armored car on the open east apron, hull facing G7; visible in the default camera view.
+		FVector G6Loc = FVector::ZeroVector;
+		if (FindP8Slot(FVector2D(570.0, -1600.0), 108.5f, true, G6Loc))
+		{
+			SpawnP8Member(CombatGroupG6, FName(TEXT("P02_G6_01")), G6Loc, 108.5f, ERTSCombatFaction::Friendly, P8VehicleFriendlyBlue, ERTSCombatMemberRole::ArmoredVehicle, TEXT("ArmoredVehicle"));
+		}
+		else
+		{
+			++P8FailedCount;
+			LogP8Combat(FString::Printf(TEXT("[P8Combat] Spawn FAIL group=%s key=P02_G6_01 role=ArmoredVehicle no clear slot"), *CombatGroupG6.ToString()), true);
+		}
+
+		// G7: single enemy armored car on the open east ground, facing G6, far enough not to be instantly destroyed at round start.
+		FVector G7Loc = FVector::ZeroVector;
+		if (FindP8Slot(FVector2D(0.0, 100.0), -71.5f, true, G7Loc))
+		{
+			SpawnP8Member(CombatGroupG7, FName(TEXT("P02_G7_01")), G7Loc, -71.5f, ERTSCombatFaction::Enemy, P8VehicleEnemyRed, ERTSCombatMemberRole::ArmoredVehicle, TEXT("ArmoredVehicle"));
+		}
+		else
+		{
+			++P8FailedCount;
+			LogP8Combat(FString::Printf(TEXT("[P8Combat] Spawn FAIL group=%s key=P02_G7_01 role=ArmoredVehicle no clear slot"), *CombatGroupG7.ToString()), true);
+		}
+
+		int32 TotalCombatUnits = 0;
+		int32 FriendlyCombatUnits = 0;
+		int32 EnemyCombatUnits = 0;
+		int32 G5Count = 0;
+		int32 G6Count = 0;
+		int32 G7Count = 0;
+		for (TActorIterator<ARTSSelectionMember> It(World); It; ++It)
+		{
+			const ARTSSelectionMember& Actor = **It;
+			if (!Actor.IsCombatMember() || !Actor.IsCombatAlive())
+			{
+				continue;
+			}
+			++TotalCombatUnits;
+			if (Actor.GetCombatFaction() == ERTSCombatFaction::Enemy) { ++EnemyCombatUnits; } else { ++FriendlyCombatUnits; }
+			if (Actor.GetSelectionGroupKey() == CombatGroupG5) { ++G5Count; }
+			else if (Actor.GetSelectionGroupKey() == CombatGroupG6) { ++G6Count; }
+			else if (Actor.GetSelectionGroupKey() == CombatGroupG7) { ++G7Count; }
+		}
+		const FRTSCombatSnapshot PreStartSnapshot = Simulation->GetSnapshot();
+		const bool bP8SpawnPass = P8FailedCount == 0 && P8SpawnedCount == 5 && TotalCombatUnits == 23 && FriendlyCombatUnits == 16 && EnemyCombatUnits == 7
+			&& G5Count == 3 && G6Count == 1 && G7Count == 1 && PreStartSnapshot.Units.Num() == 23;
+		const FString P8Report = FString::Printf(TEXT("[P8Combat] Spawn %s: added=%d/5 total=%d friendly=%d enemy=%d G5=%d G6=%d G7=%d registered=%d G6=(%.0f,%.0f) G7=(%.0f,%.0f)"),
+			bP8SpawnPass ? TEXT("PASS") : TEXT("FAIL"), P8SpawnedCount, TotalCombatUnits, FriendlyCombatUnits, EnemyCombatUnits, G5Count, G6Count, G7Count, PreStartSnapshot.Units.Num(),
+			G6Loc.X, G6Loc.Y, G7Loc.X, G7Loc.Y);
+		LogP8Combat(P8Report, !bP8SpawnPass);
+
+		// P9: red standard infantry squads G8 (west) and G9 (north), Test_Combat campaign mode (RTS.Capture=2) only.
+		const IConsoleVariable* CaptureModeCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("RTS.Capture"));
+		const int32 RequestedCaptureMode = CaptureModeCVar ? CaptureModeCVar->GetInt() : 2;
+		if (CVarRTSP9Squads.GetValueOnGameThread() != 0 && RequestedCaptureMode == 2)
+		{
+			int32 P9SpawnedCount = 0;
+			int32 P9FailedCount = 0;
+			TArray<FVector> P9Positions;
+			const auto LogP9Squads = [World](const FString& Line, bool bError)
+			{
+				UKismetSystemLibrary::PrintString(World, Line, false, true, bError ? FLinearColor(1.0f, 0.25f, 0.2f) : FLinearColor(1.0f, 0.6f, 0.35f), 8.0f, FName(TEXT("P9Squads")));
+				UE_LOG(LogRTSEntry, Display, TEXT("%s"), *Line);
+				if (bError)
+				{
+					UE_LOG(LogRTSEntry, Error, TEXT("%s"), *Line);
+				}
+			};
+			const auto SpawnP9Squad = [&](FName GroupKey, const TCHAR* UnitPrefix, const FVector2D& CenterXY)
+			{
+				const float Yaw = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(-CenterXY.Y, -CenterXY.X)));
+				const FVector Forward = FRotator(0.0f, Yaw, 0.0f).Vector();
+				const FVector Right = FVector::CrossProduct(FVector::UpVector, Forward);
+				for (int32 Member = 0; Member < 3; ++Member)
+				{
+					const FVector2D BaseXY = CenterXY + (Member - 1) * 390.0 * FVector2D(Right.X, Right.Y);
+					const FName MemberKey(*FString::Printf(TEXT("%s_%02d"), UnitPrefix, Member + 1));
+					FVector Loc = FVector::ZeroVector;
+					if (!FindP8Slot(BaseXY, Yaw, false, Loc))
+					{
+						++P9FailedCount;
+						LogP9Squads(FString::Printf(TEXT("[P9Squads] Spawn FAIL group=%s key=%s role=Infantry base=(%.0f,%.0f) no clear slot"), *GroupKey.ToString(), *MemberKey.ToString(), BaseXY.X, BaseXY.Y), true);
+						continue;
+					}
+					const int32 BeforeSpawned = P8SpawnedCount;
+					const int32 BeforeFailed = P8FailedCount;
+					SpawnP8Member(GroupKey, MemberKey, Loc, Yaw, ERTSCombatFaction::Enemy, P9EnemyRed, ERTSCombatMemberRole::Infantry, TEXT("Infantry"));
+					if (P8SpawnedCount > BeforeSpawned && P8FailedCount == BeforeFailed)
+					{
+						++P9SpawnedCount;
+						P9Positions.Add(Loc);
+					}
+					else
+					{
+						++P9FailedCount;
+					}
+				}
+			};
+			SpawnP9Squad(CombatGroupG8, TEXT("P02_G8"), FVector2D(-5600.0, -1300.0));
+			SpawnP9Squad(CombatGroupG9, TEXT("P02_G9"), FVector2D(-1400.0, 4600.0));
+			double P9MinSpacing = TNumericLimits<double>::Max();
+			for (int32 A = 0; A < P9Positions.Num(); ++A)
+			{
+				for (int32 B = A + 1; B < P9Positions.Num(); ++B)
+				{
+					P9MinSpacing = FMath::Min(P9MinSpacing, FVector::Dist2D(P9Positions[A], P9Positions[B]));
+				}
+			}
+			int32 P9TotalUnits = 0;
+			int32 P9FriendlyUnits = 0;
+			int32 P9EnemyUnits = 0;
+			int32 P9G8Count = 0;
+			int32 P9G9Count = 0;
+			for (TActorIterator<ARTSSelectionMember> It(World); It; ++It)
+			{
+				const ARTSSelectionMember& Actor = **It;
+				if (!Actor.IsCombatMember() || !Actor.IsCombatAlive())
+				{
+					continue;
+				}
+				++P9TotalUnits;
+				if (Actor.GetCombatFaction() == ERTSCombatFaction::Enemy) { ++P9EnemyUnits; } else { ++P9FriendlyUnits; }
+				if (Actor.GetSelectionGroupKey() == CombatGroupG8) { ++P9G8Count; }
+				else if (Actor.GetSelectionGroupKey() == CombatGroupG9) { ++P9G9Count; }
+			}
+			const FRTSCombatSnapshot P9Snapshot = Simulation->GetSnapshot();
+			const bool bP9Pass = P9FailedCount == 0 && P9SpawnedCount == 6 && P9TotalUnits == 29 && P9FriendlyUnits == 16 && P9EnemyUnits == 13
+				&& P9G8Count == 3 && P9G9Count == 3 && P9Snapshot.Units.Num() == 29 && P9MinSpacing >= 290.0;
+			LogP9Squads(FString::Printf(TEXT("[P9Squads] Spawn %s: added=%d/6 total=%d friendly=%d enemy=%d G8=%d G9=%d registered=%d minSpacing=%.1fcm"),
+				bP9Pass ? TEXT("PASS") : TEXT("FAIL"), P9SpawnedCount, P9TotalUnits, P9FriendlyUnits, P9EnemyUnits, P9G8Count, P9G9Count, P9Snapshot.Units.Num(), P9Positions.Num() > 1 ? P9MinSpacing : 0.0), !bP9Pass);
+		}
 	}
 
 	CombatSimulation = Simulation;

@@ -284,16 +284,19 @@ namespace RTSNavLab
 		}
 	}
 
-	inline bool ValidateNavSegment(UWorld& World, const FVector& From, const FVector& To)
+	// Optional Query: the same planner query (including dynamic vehicle hulls / radius) used to
+	// validate Recast legs; nullptr keeps the original default 130 cm infantry check.
+	inline bool ValidateNavSegment(UWorld& World, const FVector& From, const FVector& To, const FRTSFormationQuery* Query = nullptr)
 	{
 		const double Len = FVector::Dist2D(From, To);
 		const int32 Steps = FMath::Max(1, FMath::CeilToInt(Len / 40.0));
+		const double MaxStep = Query ? Query->MaxStep : FRTSFormationPlanner::MaxStep;
 		FVector Prev = From;
 		for (int32 I = 1; I <= Steps; ++I)
 		{
 			FVector Point = FMath::Lerp(From, To, static_cast<double>(I) / Steps);
-			if (!FRTSFormationPlanner::ProjectGround(World, Point, FRTSFormationPlanner::MaxStep, Point)
-				|| !FRTSFormationPlanner::CanStep(World, Prev, Point))
+			if (!FRTSFormationPlanner::ProjectGround(World, Point, MaxStep, Point)
+				|| !(Query ? FRTSFormationPlanner::CanStep(World, Prev, Point, *Query) : FRTSFormationPlanner::CanStep(World, Prev, Point)))
 			{
 				return false;
 			}
@@ -302,7 +305,7 @@ namespace RTSNavLab
 		return true;
 	}
 
-	inline bool GroundAndValidatePath(UWorld& World, const FVector& Start, const TArray<FVector>& Candidate, TArray<FVector>& OutPath)
+	inline bool GroundAndValidatePath(UWorld& World, const FVector& Start, const TArray<FVector>& Candidate, TArray<FVector>& OutPath, const FRTSFormationQuery* Query = nullptr)
 	{
 		OutPath.Reset();
 		FVector Prev = Start;
@@ -317,7 +320,7 @@ namespace RTSNavLab
 			{
 				continue;
 			}
-			if (!ValidateNavSegment(World, Prev, Point))
+			if (!ValidateNavSegment(World, Prev, Point, Query))
 			{
 				return false;
 			}
@@ -370,7 +373,7 @@ namespace RTSNavLab
 		return true;
 	}
 
-	inline bool BuildNavLeg(UWorld& World, const FVector& Start, const FVector& Goal, TArray<FVector>& OutLeg)
+	inline bool BuildNavLeg(UWorld& World, const FVector& Start, const FVector& Goal, TArray<FVector>& OutLeg, const FRTSFormationQuery* Query = nullptr)
 	{
 		FStats& S = StatsFor(&World);
 		++S.NavSegQueries;
@@ -409,7 +412,7 @@ namespace RTSNavLab
 		{
 			Candidate.Add(Goal);
 		}
-		if (!GroundAndValidatePath(World, Start, Candidate, OutLeg))
+		if (!GroundAndValidatePath(World, Start, Candidate, OutLeg, Query))
 		{
 			++S.NavFailClearance;
 			return false;
@@ -418,7 +421,7 @@ namespace RTSNavLab
 	}
 
 	// Replace a single original FindPath request with a full non-partial Recast path.
-	inline bool TryBuildNavPath(UWorld& World, const FVector& Start, const FVector& Goal, TArray<FVector>& OutPath)
+	inline bool TryBuildNavPath(UWorld& World, const FVector& Start, const FVector& Goal, TArray<FVector>& OutPath, const FRTSFormationQuery* Query = nullptr)
 	{
 		if (!NavEnabled(&World))
 		{
@@ -427,7 +430,7 @@ namespace RTSNavLab
 		FStats& S = StatsFor(&World);
 		++S.NavRequests;
 		TArray<FVector> Leg;
-		if (!BuildNavLeg(World, Start, Goal, Leg))
+		if (!BuildNavLeg(World, Start, Goal, Leg, Query))
 		{
 			++S.NavFallback;
 			return false;
@@ -439,7 +442,7 @@ namespace RTSNavLab
 	}
 
 	// Replace a preset corridor path: Recast is queried per original corner segment and concatenated.
-	inline bool TryBuildNavCorridorPath(UWorld& World, const FVector& Start, const TArray<FVector>& Corners, TArray<FVector>& OutPath)
+	inline bool TryBuildNavCorridorPath(UWorld& World, const FVector& Start, const TArray<FVector>& Corners, TArray<FVector>& OutPath, const FRTSFormationQuery* Query = nullptr)
 	{
 		if (!NavEnabled(&World))
 		{
@@ -458,7 +461,7 @@ namespace RTSNavLab
 				continue;
 			}
 			TArray<FVector> Leg;
-			if (!BuildNavLeg(World, LegStart, Corner, Leg))
+			if (!BuildNavLeg(World, LegStart, Corner, Leg, Query))
 			{
 				++S.NavFallback;
 				return false;
@@ -470,7 +473,7 @@ namespace RTSNavLab
 			LegStart = Corner;
 		}
 		TArray<FVector> Verified;
-		if (Full.IsEmpty() || !GroundAndValidatePath(World, Start, Full, Verified))
+		if (Full.IsEmpty() || !GroundAndValidatePath(World, Start, Full, Verified, Query))
 		{
 			++S.NavFailClearance;
 			++S.NavFallback;

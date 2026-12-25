@@ -115,6 +115,9 @@ namespace
 		if (Key.EndsWith(TEXT("G1"))) { return TEXT("G1 蓝队"); }
 		if (Key.EndsWith(TEXT("G3"))) { return TEXT("G3 青队"); }
 		if (Key.EndsWith(TEXT("G2"))) { return TEXT("G2 红队"); }
+		if (Key.EndsWith(TEXT("G5"))) { return TEXT("G5 反甲"); }
+		if (Key.EndsWith(TEXT("G6"))) { return TEXT("G6 装甲车"); }
+		if (Key.EndsWith(TEXT("G7"))) { return TEXT("G7 装甲车"); }
 		return Key;
 	}
 
@@ -267,6 +270,8 @@ void ARTSPlayerController::SetupInputComponent()
 	InputComponent->BindKey(EKeys::R, IE_Pressed, this, &ARTSPlayerController::OrderSelectedRetreat).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::H, IE_Pressed, this, &ARTSPlayerController::OnHoldPositionPressed).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::B, IE_Pressed, this, &ARTSPlayerController::OnGarrisonTogglePressed).bExecuteWhenPaused = true;
+	InputComponent->BindKey(EKeys::N, IE_Pressed, this, &ARTSPlayerController::OnSupplyReplacementPressed).bExecuteWhenPaused = true;
+	InputComponent->BindKey(EKeys::V, IE_Pressed, this, &ARTSPlayerController::OnSupplyReinforcementPressed).bExecuteWhenPaused = true;
 	InputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &ARTSPlayerController::CycleFriendlySquad).bExecuteWhenPaused = true;
 	for (const FKey& Key : {EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine})
 	{
@@ -1817,6 +1822,155 @@ void ARTSPlayerController::OnGarrisonTogglePressed()
 	Report(BackendNotice, bResult, Detail);
 }
 
+void ARTSPlayerController::OnSupplyReplacementPressed()
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (!Simulation || !Simulation->IsScenarioStarted())
+	{
+		return;
+	}
+	const FRTSCombatSnapshot Combat = Simulation->GetSnapshot();
+	const FRTSSupplySnapshot Supply = Simulation->GetSupplySnapshot();
+	// Other modes/maps leave N completely untouched.
+	if (!Supply.bEnabled || !Combat.bCampaignEnabled)
+	{
+		return;
+	}
+	const auto Report = [this](const FString& Notice, bool bValid, const FString& Log)
+	{
+		SetOrderNotice(Notice, bValid, false);
+		UE_LOG(LogRTSInput, Display, TEXT("[RTSSupplyInput] %s"), *Log);
+#if !UE_BUILD_SHIPPING
+		UKismetSystemLibrary::PrintString(this, FString::Printf(TEXT("[RTSSupplyInput] %s"), *Log), false, true);
+#endif
+	};
+	if (IsPaused() || World->IsPaused())
+	{
+		Report(TEXT("游戏已暂停 · 无法补员或增援"), false, TEXT("key=N result=rejected reason=Paused"));
+		return;
+	}
+	if (Combat.bCampaignBriefing || Combat.CampaignPhase == ERTSCampaignPhase::Briefing || Simulation->IsCampaignBriefingFrozen())
+	{
+		Report(TEXT("简报阶段 · 无法补员或增援"), false, TEXT("key=N result=rejected reason=Briefing"));
+		return;
+	}
+	if (Combat.Outcome != ERTSCombatOutcome::Ongoing || Combat.CampaignPhase == ERTSCampaignPhase::Resolved)
+	{
+		Report(TEXT("战斗已结束 · 无法补员或增援"), false, TEXT("key=N result=rejected reason=Terminal"));
+		return;
+	}
+	TArray<FName> SelectedGroups;
+	CollectSelectedCombatGroups(SelectedGroups);
+	if (SelectedGroups.IsEmpty())
+	{
+		Report(TEXT("未选中队伍 · 请先选中一支友方小队后按 N 补员"), false, TEXT("key=N result=rejected reason=NoSelection"));
+		return;
+	}
+	if (SelectedGroups.Num() > 1)
+	{
+		Report(FString::Printf(TEXT("已选 %d 支队伍 · 请只选中一支友方小队后再按 N 补员"), SelectedGroups.Num()), false,
+			FString::Printf(TEXT("key=N result=rejected reason=MultiSelect groups=%d"), SelectedGroups.Num()));
+		return;
+	}
+	const FName Group = SelectedGroups[0];
+	ERTSCombatFaction Faction = ERTSCombatFaction::Friendly;
+	if (!Simulation->GetGroupFaction(Group, Faction) || Faction != ERTSCombatFaction::Friendly)
+	{
+		Report(TEXT("仅蓝方队伍可补员"), false, FString::Printf(TEXT("key=N result=rejected reason=NotFriendlyGroup group=%s"), *Group.ToString()));
+		return;
+	}
+	FString Notice;
+	const bool bResult = Simulation->RequestReplacement(Group, Notice);
+	if (bResult)
+	{
+		// Re-apply the same group selection so newly spawned replacements join the current selection.
+		ApplySelection({Group});
+		const FRTSSupplySnapshot After = Simulation->GetSupplySnapshot();
+		const FString FinalNotice = Notice.IsEmpty() ? FString(TEXT("补员成功")) : Notice;
+		Report(FinalNotice, true, FString::Printf(TEXT("key=N result=success group=%s balance=%d selected=%d notice=%s"),
+			*Group.ToString(), After.Balance, SelectedActors.Num(), *FinalNotice));
+		return;
+	}
+	const FString FinalNotice = Notice.IsEmpty() ? FString(TEXT("补员被拒绝")) : Notice;
+	Report(FinalNotice, false, FString::Printf(TEXT("key=N result=rejected group=%s balance=%d notice=%s"), *Group.ToString(), Supply.Balance, *FinalNotice));
+}
+
+void ARTSPlayerController::OnSupplyReinforcementPressed()
+{
+	UWorld* World = GetWorld();
+	if (!World || !IsLocalController())
+	{
+		return;
+	}
+	URTSCombatSimulation* Simulation = World->GetSubsystem<URTSCombatSimulation>();
+	if (!Simulation || !Simulation->IsScenarioStarted())
+	{
+		return;
+	}
+	const FRTSCombatSnapshot Combat = Simulation->GetSnapshot();
+	const FRTSSupplySnapshot Supply = Simulation->GetSupplySnapshot();
+	// Other modes/maps leave V completely untouched.
+	if (!Supply.bEnabled || !Combat.bCampaignEnabled)
+	{
+		return;
+	}
+	const auto Report = [this](const FString& Notice, bool bValid, const FString& Log)
+	{
+		SetOrderNotice(Notice, bValid, false);
+		UE_LOG(LogRTSInput, Display, TEXT("[RTSSupplyInput] %s"), *Log);
+#if !UE_BUILD_SHIPPING
+		UKismetSystemLibrary::PrintString(this, FString::Printf(TEXT("[RTSSupplyInput] %s"), *Log), false, true);
+#endif
+	};
+	if (IsPaused() || World->IsPaused())
+	{
+		Report(TEXT("游戏已暂停 · 无法补员或增援"), false, TEXT("key=V result=rejected reason=Paused"));
+		return;
+	}
+	if (Combat.bCampaignBriefing || Combat.CampaignPhase == ERTSCampaignPhase::Briefing || Simulation->IsCampaignBriefingFrozen())
+	{
+		Report(TEXT("简报阶段 · 无法补员或增援"), false, TEXT("key=V result=rejected reason=Briefing"));
+		return;
+	}
+	if (Combat.Outcome != ERTSCombatOutcome::Ongoing || Combat.CampaignPhase == ERTSCampaignPhase::Resolved)
+	{
+		Report(TEXT("战斗已结束 · 无法补员或增援"), false, TEXT("key=V result=rejected reason=Terminal"));
+		return;
+	}
+	FString Notice;
+	const bool bResult = Simulation->RequestReinforcement(Notice);
+	if (bResult)
+	{
+		bool bHadSelection = false;
+		for (const TWeakObjectPtr<AActor>& Weak : SelectedActors)
+		{
+			if (Eligible(Weak.Get()))
+			{
+				bHadSelection = true;
+				break;
+			}
+		}
+		const FName ReinforcementGroup = Supply.ReinforcementGroupKey.IsNone() ? FName(TEXT("P02_Combat_G4")) : Supply.ReinforcementGroupKey;
+		if (!bHadSelection)
+		{
+			ApplySelection({ReinforcementGroup});
+		}
+		const FRTSSupplySnapshot After = Simulation->GetSupplySnapshot();
+		const FString FinalNotice = Notice.IsEmpty() ? FString(TEXT("增援已到达")) : Notice;
+		Report(FinalNotice, true, FString::Printf(TEXT("key=V result=success group=%s balance=%d autoSelected=%d selected=%d notice=%s"),
+			*ReinforcementGroup.ToString(), After.Balance, bHadSelection ? 0 : 1, SelectedActors.Num(), *FinalNotice));
+		return;
+	}
+	const FString FinalNotice = Notice.IsEmpty() ? FString(TEXT("增援被拒绝")) : Notice;
+	Report(FinalNotice, false, FString::Printf(TEXT("key=V result=rejected group=%s balance=%d notice=%s"),
+		*Supply.ReinforcementGroupKey.ToString(), Supply.Balance, *FinalNotice));
+}
+
 void ARTSPlayerController::CycleFriendlySquad()
 {
 	UWorld* World = GetWorld();
@@ -1976,6 +2130,7 @@ void ARTSPlayerController::OrderSelectedCover()
 	}
 
 	int32 AcceptedCount = 0;
+	int32 WaitingCount = 0;
 	int32 FailedCount = 0;
 	FString FailureReason;
 	FString Detail;
@@ -1990,9 +2145,15 @@ void ARTSPlayerController::OrderSelectedCover()
 				break;
 			}
 		}
-		const bool bWasRetreating = SquadBefore && SquadBefore->bRetreating;
+		const bool bWasRetreating = (SquadBefore && SquadBefore->bRetreating)
+			|| Simulation->GetGroupDoorWaitType(Group) == ERTSDoorWaitType::Retreat;
 		const bool bAccepted = Simulation->TakeCover(Group, NAME_None);
-		if (bAccepted)
+		const ERTSDoorWaitType DoorWait = Simulation->GetGroupDoorWaitType(Group);
+		if (DoorWait == ERTSDoorWaitType::Cover)
+		{
+			++WaitingCount;
+		}
+		else if (bAccepted)
 		{
 			++AcceptedCount;
 		}
@@ -2004,7 +2165,8 @@ void ARTSPlayerController::OrderSelectedCover()
 				FailureReason = bWasRetreating ? TEXT("撤退中锁定") : TEXT("无可用掩体或无法到达");
 			}
 		}
-		Detail += FString::Printf(TEXT(" %s=%s"), *Group.ToString(), bAccepted ? TEXT("accepted") : TEXT("rejected"));
+		const TCHAR* GroupOutcome = DoorWait == ERTSDoorWaitType::Cover ? TEXT("waiting") : (bAccepted ? TEXT("accepted") : TEXT("rejected"));
+		Detail += FString::Printf(TEXT(" %s=%s"), *Group.ToString(), GroupOutcome);
 	}
 
 	const FRTSCombatSnapshot After = Simulation->GetSnapshot();
@@ -2041,25 +2203,43 @@ void ARTSPlayerController::OrderSelectedCover()
 	if (AcceptedCount > 0)
 	{
 		FString Notice;
-		if (FailedCount == 0)
+		if (FailedCount == 0 && WaitingCount == 0)
 		{
 			Notice = FString::Printf(TEXT("已找掩体 · %d 队（预订 %d 槽 · 实际受保护人数 %d）"), AcceptedCount, ReservedSlots, OccupiedSlots);
+		}
+		else if (FailedCount == 0)
+		{
+			Notice = FString::Printf(TEXT("已找掩体 %d 队 · %d 队等待前哨站门开启（开门后自动前往掩体）"), AcceptedCount, WaitingCount);
 		}
 		else
 		{
 			Notice = FString::Printf(TEXT("已找掩体 %d 队 · %d 队拒绝：%s"), AcceptedCount, FailedCount, *FailureReason);
+			if (WaitingCount > 0)
+			{
+				Notice += FString::Printf(TEXT(" · %d 队等待前哨站门开启"), WaitingCount);
+			}
 		}
-		Report(Notice, FailedCount == 0, FailedCount > 0,
-			FString::Printf(TEXT("result=issued groups=%d accepted=%d failed=%d reserved=%d protected=%d reason=%s%s"), Groups.Num(), AcceptedCount, FailedCount, ReservedSlots, OccupiedSlots, *FailureReason, *CoverDetail));
+		Report(Notice, FailedCount == 0, FailedCount > 0 || WaitingCount > 0,
+			FString::Printf(TEXT("result=issued groups=%d accepted=%d waiting=%d failed=%d reserved=%d protected=%d reason=%s%s"), Groups.Num(), AcceptedCount, WaitingCount, FailedCount, ReservedSlots, OccupiedSlots, *FailureReason, *CoverDetail));
 		if (bHasMarkerAnchor && AcceptedSquadsWithCover > 0)
 		{
 			AddOrderMarker(MarkerAnchor, true, FVector2D::ZeroVector, true, FString::Printf(TEXT("掩体 · %d 队"), AcceptedSquadsWithCover));
 		}
 	}
+	else if (WaitingCount > 0 && FailedCount == 0)
+	{
+		Report(FString::Printf(TEXT("等待前哨站门开启 · %d 队（开门后自动前往掩体）"), WaitingCount), true, false,
+			FString::Printf(TEXT("result=waiting groups=%d accepted=0 waiting=%d failed=0 reason=WaitingDoor%s"), Groups.Num(), WaitingCount, *CoverDetail));
+	}
+	else if (WaitingCount > 0)
+	{
+		Report(FString::Printf(TEXT("等待前哨站门开启 %d 队 · %d 队拒绝：%s"), WaitingCount, FailedCount, *FailureReason), false, true,
+			FString::Printf(TEXT("result=waiting groups=%d accepted=0 waiting=%d failed=%d reason=%s%s"), Groups.Num(), WaitingCount, FailedCount, *FailureReason, *CoverDetail));
+	}
 	else
 	{
 		Report(FString::Printf(TEXT("无法找掩体 · %s"), *FailureReason), false, false,
-			FString::Printf(TEXT("result=rejected groups=%d accepted=0 failed=%d reason=%s"), Groups.Num(), FailedCount, *FailureReason));
+			FString::Printf(TEXT("result=rejected groups=%d accepted=0 waiting=0 failed=%d reason=%s"), Groups.Num(), FailedCount, *FailureReason));
 	}
 }
 
@@ -2149,6 +2329,7 @@ void ARTSPlayerController::OrderSelectedRetreat()
 
 	int32 StartedCount = 0;
 	int32 AlreadyCount = 0;
+	int32 WaitingCount = 0;
 	int32 FailedCount = 0;
 	FString FailureReason;
 	for (FGroupRetreatBefore& State : States)
@@ -2171,9 +2352,15 @@ void ARTSPlayerController::OrderSelectedRetreat()
 		const bool bRetreatingAfter = SquadAfter && SquadAfter->bRetreating;
 		const int32 AttemptsAfter = SquadAfter ? SquadAfter->RetreatAttempts : State.Attempts;
 		const int32 ReservedAfter = SquadAfter ? SquadAfter->CoverReservedSlots : State.ReservedSlots;
+		const ERTSDoorWaitType DoorWait = Simulation->GetGroupDoorWaitType(State.Group);
 		const bool bStarted = bRetreatingAfter && (!State.bRetreating || AttemptsAfter > State.Attempts);
 		const TCHAR* Outcome = TEXT("rejected");
-		if (bStarted)
+		if (DoorWait == ERTSDoorWaitType::Retreat)
+		{
+			++WaitingCount;
+			Outcome = TEXT("waiting");
+		}
+		else if (bStarted)
 		{
 			++StartedCount;
 			Outcome = TEXT("started");
@@ -2198,30 +2385,62 @@ void ARTSPlayerController::OrderSelectedRetreat()
 	if (StartedCount > 0)
 	{
 		FString Notice;
-		if (FailedCount == 0 && AlreadyCount == 0)
+		if (FailedCount == 0 && AlreadyCount == 0 && WaitingCount == 0)
 		{
 			Notice = FString::Printf(TEXT("已撤退 · %d 队（清空队列并锁定）"), StartedCount);
+		}
+		else if (FailedCount == 0 && AlreadyCount == 0)
+		{
+			Notice = FString::Printf(TEXT("已撤退 %d 队 · %d 队等待前哨站门开启（开门后自动撤退）"), StartedCount, WaitingCount);
 		}
 		else if (FailedCount == 0)
 		{
 			Notice = FString::Printf(TEXT("已撤退 %d 队 · %d 队已在撤退"), StartedCount, AlreadyCount);
+			if (WaitingCount > 0)
+			{
+				Notice += FString::Printf(TEXT(" · %d 队等待前哨站门开启"), WaitingCount);
+			}
 		}
 		else
 		{
 			Notice = FString::Printf(TEXT("已撤退 %d 队 · %d 队拒绝：%s"), StartedCount, FailedCount, *FailureReason);
+			if (WaitingCount > 0)
+			{
+				Notice += FString::Printf(TEXT(" · %d 队等待前哨站门开启"), WaitingCount);
+			}
 		}
-		Report(Notice, FailedCount == 0, FailedCount > 0,
-			FString::Printf(TEXT("result=issued groups=%d started=%d already=%d rejected=%d reason=%s%s"), Groups.Num(), StartedCount, AlreadyCount, FailedCount, *FailureReason, *Detail));
+		Report(Notice, FailedCount == 0, FailedCount > 0 || WaitingCount > 0,
+			FString::Printf(TEXT("result=issued groups=%d started=%d already=%d waiting=%d rejected=%d reason=%s%s"), Groups.Num(), StartedCount, AlreadyCount, WaitingCount, FailedCount, *FailureReason, *Detail));
+	}
+	else if (WaitingCount > 0 && FailedCount == 0)
+	{
+		FString Notice = FString::Printf(TEXT("等待前哨站门开启 · %d 队（开门后自动撤退）"), WaitingCount);
+		if (AlreadyCount > 0)
+		{
+			Notice += FString::Printf(TEXT(" · %d 队已在撤退"), AlreadyCount);
+		}
+		Report(Notice, true, false,
+			FString::Printf(TEXT("result=waiting groups=%d started=0 already=%d waiting=%d rejected=0 reason=WaitingDoor%s"), Groups.Num(), AlreadyCount, WaitingCount, *Detail));
 	}
 	else if (AlreadyCount > 0 && FailedCount == 0)
 	{
 		Report(FString::Printf(TEXT("%d 队已在撤退中（锁定）"), AlreadyCount), true, false,
-			FString::Printf(TEXT("result=already groups=%d already=%d%s"), Groups.Num(), AlreadyCount, *Detail));
+			FString::Printf(TEXT("result=already groups=%d started=0 already=%d waiting=0%s"), Groups.Num(), AlreadyCount, *Detail));
+	}
+	else if (WaitingCount > 0)
+	{
+		FString Notice = FString::Printf(TEXT("等待前哨站门开启 %d 队 · %d 队拒绝：%s"), WaitingCount, FailedCount, *FailureReason);
+		if (AlreadyCount > 0)
+		{
+			Notice += FString::Printf(TEXT(" · %d 队已在撤退"), AlreadyCount);
+		}
+		Report(Notice, false, true,
+			FString::Printf(TEXT("result=waiting groups=%d started=0 already=%d waiting=%d rejected=%d reason=%s%s"), Groups.Num(), AlreadyCount, WaitingCount, FailedCount, *FailureReason, *Detail));
 	}
 	else
 	{
 		Report(FString::Printf(TEXT("撤退被拒绝 · %s"), *FailureReason), false, false,
-			FString::Printf(TEXT("result=rejected groups=%d started=0 already=%d rejected=%d reason=%s%s"), Groups.Num(), AlreadyCount, FailedCount, *FailureReason, *Detail));
+			FString::Printf(TEXT("result=rejected groups=%d started=0 already=%d waiting=0 rejected=%d reason=%s%s"), Groups.Num(), AlreadyCount, FailedCount, *FailureReason, *Detail));
 	}
 }
 

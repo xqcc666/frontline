@@ -6,8 +6,9 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
-#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 #include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 #include "Kismet/KismetSystemLibrary.h"
 #endif
 
@@ -32,6 +33,248 @@ namespace
 	constexpr double StandbyMaxTravel = 340.0;
 	constexpr float StandbyReleaseDelay = 0.45f;
 	constexpr float StandbyReturnCooldown = 0.35f;
+
+	// ---- Runtime turn-rate control (RTS.Turn.*) ----
+	static TAutoConsoleVariable<float> CVarRTSTurnInfantry(
+		TEXT("RTS.Turn.Infantry"),
+		360.0f,
+		TEXT("Squad infantry (normal and anti-armor) max turn rate in degrees/second. Positive finite value, clamped 5..1440. Default 360."),
+		ECVF_Cheat);
+	static TAutoConsoleVariable<float> CVarRTSTurnVehicle(
+		TEXT("RTS.Turn.Vehicle"),
+		90.0f,
+		TEXT("Squad vehicle hull max turn rate in degrees/second; hull turns in place before driving. Positive finite value, clamped 5..720. Default 90."),
+		ECVF_Cheat);
+	static TAutoConsoleVariable<int32> CVarRTSTurnDebug(
+		TEXT("RTS.Turn.Debug"),
+		0,
+		TEXT("Log [RTSTurn] turning start/end yaw, duration, rate, max step, drift/progress and over-budget. 0=off (default), 1=on."),
+		ECVF_Cheat);
+
+	constexpr float MinTurnRateDeg = 5.0f;
+	constexpr float MaxInfantryTurnRateDeg = 1440.0f;
+	constexpr float MaxVehicleTurnRateDeg = 720.0f;
+	// Finite vehicle turn-time credit: one 180-degree equivalent per no-translation phase.
+	constexpr float VehicleTurnCreditDeg = 180.0f;
+	constexpr float VehicleTurnCreditResetDistance = 50.0f;
+
+	float GetInfantryTurnRateDeg()
+	{
+		const float Value = CVarRTSTurnInfantry.GetValueOnGameThread();
+		return FMath::IsFinite(Value) ? FMath::Clamp(Value, MinTurnRateDeg, MaxInfantryTurnRateDeg) : 360.0f;
+	}
+
+	float GetVehicleTurnRateDeg()
+	{
+		const float Value = CVarRTSTurnVehicle.GetValueOnGameThread();
+		return FMath::IsFinite(Value) ? FMath::Clamp(Value, MinTurnRateDeg, MaxVehicleTurnRateDeg) : 90.0f;
+	}
+
+	bool IsRTSTurnDebugEnabled()
+	{
+		return CVarRTSTurnDebug.GetValueOnGameThread() != 0;
+	}
+
+	TMap<TWeakObjectPtr<const AActor>, double> GRTSTurnLogLast;
+
+	void ResetRTSTurnDebugLog()
+	{
+		GRTSTurnLogLast.Reset();
+	}
+
+	bool RTSTurnLogAllowed(const AActor* Actor, double Interval = 0.1)
+	{
+		if (!Actor)
+		{
+			return false;
+		}
+		if (GRTSTurnLogLast.Num() > 512)
+		{
+			GRTSTurnLogLast.Reset();
+		}
+		const double Now = FPlatformTime::Seconds();
+		double& Last = GRTSTurnLogLast.FindOrAdd(TWeakObjectPtr<const AActor>(Actor));
+		if (Last > 0.0 && Now - Last < Interval)
+		{
+			return false;
+		}
+		Last = Now;
+		return true;
+	}
+
+	// Shortest-arc yaw step limited to Rate * DeltaSeconds; +-180 ties always turn the same way.
+	float LimitTurnYaw(float CurrentYaw, float DesiredYaw, float MaxRateDeg, float DeltaSeconds, float& OutAppliedDelta)
+	{
+		float Delta = FMath::FindDeltaAngleDegrees(CurrentYaw, DesiredYaw);
+		if (FMath::Abs(FMath::Abs(Delta) - 180.0f) < 1e-3f)
+		{
+			Delta = 180.0f;
+		}
+		const float MaxStep = FMath::Max(0.0f, MaxRateDeg) * FMath::Max(0.0f, DeltaSeconds);
+		const float Applied = FMath::Clamp(Delta, -MaxStep, MaxStep);
+		OutAppliedDelta = Applied;
+		return FMath::UnwindDegrees(CurrentYaw + Applied);
+	}
+
+	template <typename TMember>
+	void TurnTelemetryBegin(TMember& Member, const AActor* Actor, const FName& GroupKey, const FName& MemberKey, float CurrentYaw, float TargetYaw, const FVector& Pos, float RateDeg)
+	{
+		Member.bTurnActive = true;
+		Member.TurnStartYaw = CurrentYaw;
+		Member.TurnTargetYaw = TargetYaw;
+		Member.TurnLastYaw = CurrentYaw;
+		Member.TurnRateDeg = RateDeg;
+		Member.TurnDuration = 0.0f;
+		Member.TurnMaxStepDeg = 0.0f;
+		Member.TurnOverBudgetDeg = 0.0f;
+		Member.TurnMaxDrift = 0.0f;
+		Member.TurnStartPos = Pos;
+		Member.TurnLastPos = Pos;
+		Member.TurnGroupKey = GroupKey;
+		Member.TurnMemberKey = MemberKey;
+		if (IsRTSTurnDebugEnabled() && RTSTurnLogAllowed(Actor, 0.1))
+		{
+			const float Angle = FMath::Abs(FMath::FindDeltaAngleDegrees(CurrentYaw, TargetYaw));
+			UE_LOG(LogRTSSquadMovement, Warning, TEXT("[RTSTurn] begin group=%s member=%s actor=%s startYaw=%.2f targetYaw=%.2f angle=%.2f rate=%.1f"),
+				*GroupKey.ToString(), *MemberKey.ToString(), Actor ? *Actor->GetName() : TEXT("-"), CurrentYaw, TargetYaw, Angle, RateDeg);
+		}
+	}
+
+	template <typename TMember>
+	void TurnTelemetryRecord(TMember& Member, float TargetYaw, float NewYaw, const FVector& NewPos, float StepSeconds, float RateDeg, float AppliedDeltaDeg)
+	{
+		if (!Member.bTurnActive)
+		{
+			return;
+		}
+		Member.TurnTargetYaw = TargetYaw;
+		Member.TurnLastYaw = NewYaw;
+		Member.TurnLastPos = NewPos;
+		Member.TurnRateDeg = RateDeg;
+		const float AbsApplied = FMath::Abs(AppliedDeltaDeg);
+		if (RateDeg > 1e-3f)
+		{
+			Member.TurnDuration += AbsApplied / RateDeg;
+		}
+		Member.TurnMaxStepDeg = FMath::Max(Member.TurnMaxStepDeg, AbsApplied);
+		const float Budget = RateDeg * FMath::Max(0.0f, StepSeconds);
+		if (AbsApplied > Budget + 1e-3f)
+		{
+			Member.TurnOverBudgetDeg = FMath::Max(Member.TurnOverBudgetDeg, AbsApplied - Budget);
+		}
+		Member.TurnMaxDrift = FMath::Max(Member.TurnMaxDrift, static_cast<float>(FVector::Dist2D(Member.TurnStartPos, NewPos)));
+	}
+
+	template <typename TMember>
+	void TurnTelemetryEnd(TMember& Member, const AActor* Actor, const TCHAR* Reason)
+	{
+		if (!Member.bTurnActive)
+		{
+			return;
+		}
+		if (IsRTSTurnDebugEnabled() && RTSTurnLogAllowed(Actor, 0.1))
+		{
+			const float Progress = static_cast<float>(FVector::Dist2D(Member.TurnStartPos, Member.TurnLastPos));
+			const float Angle = FMath::Abs(FMath::FindDeltaAngleDegrees(Member.TurnStartYaw, Member.TurnTargetYaw));
+			const float Turned = FMath::Abs(FMath::FindDeltaAngleDegrees(Member.TurnStartYaw, Member.TurnLastYaw));
+			UE_LOG(LogRTSSquadMovement, Warning, TEXT("[RTSTurn] end group=%s member=%s actor=%s reason=%s startYaw=%.2f endYaw=%.2f targetYaw=%.2f angle=%.2f turned=%.2f dur=%.3fs rate=%.1f maxStep=%.2f drift=%.1f progress=%.1f over=%.2f"),
+				*Member.TurnGroupKey.ToString(), *Member.TurnMemberKey.ToString(), Actor ? *Actor->GetName() : TEXT("-"), Reason,
+				Member.TurnStartYaw, Member.TurnLastYaw, Member.TurnTargetYaw, Angle, Turned, Member.TurnDuration, Member.TurnRateDeg,
+				Member.TurnMaxStepDeg, Member.TurnMaxDrift, Progress, Member.TurnOverBudgetDeg);
+		}
+		Member.bTurnActive = false;
+		Member.TurnStartYaw = 0.0f;
+		Member.TurnTargetYaw = 0.0f;
+		Member.TurnLastYaw = 0.0f;
+		Member.TurnRateDeg = 0.0f;
+		Member.TurnDuration = 0.0f;
+		Member.TurnMaxStepDeg = 0.0f;
+		Member.TurnOverBudgetDeg = 0.0f;
+		Member.TurnMaxDrift = 0.0f;
+		Member.TurnStartPos = FVector::ZeroVector;
+		Member.TurnLastPos = FVector::ZeroVector;
+		Member.TurnGroupKey = NAME_None;
+		Member.TurnMemberKey = NAME_None;
+	}
+
+	// Infantry move helper: rotation only changes when the displacement is actually adopted by the actor.
+	template <typename TMember>
+	bool ApplyInfantryMoveWithTurn(AActor* Actor, TMember& Member, const FName& GroupKey, const FName& MemberKey,
+		const FVector& From, const FVector& Next, const FVector& Direction, float DeltaSeconds, bool& bOutTurned)
+	{
+		bOutTurned = false;
+		const FRotator CurrentRot = Actor->GetActorRotation();
+		const FRotator TargetRot = Direction.Rotation();
+		const float CurrentYaw = CurrentRot.Yaw;
+		const float TargetYaw = TargetRot.Yaw;
+		const float Rate = GetInfantryTurnRateDeg();
+		float Applied = 0.0f;
+		const float NewYaw = LimitTurnYaw(CurrentYaw, TargetYaw, Rate, DeltaSeconds, Applied);
+		const bool bAdopted = Actor->SetActorLocationAndRotation(Next, FRotator(TargetRot.Pitch, NewYaw, TargetRot.Roll), true);
+		if (bAdopted)
+		{
+			const bool bDisplaced = FVector::DistSquared(Actor->GetActorLocation(), From) > 1e-4;
+			if (bDisplaced)
+			{
+				Member.PendingFaceYaw = TargetYaw;
+				Member.bPendingFace = FMath::Abs(FMath::FindDeltaAngleDegrees(NewYaw, TargetYaw)) > 0.1f;
+			}
+		}
+		if (bAdopted && FMath::Abs(Applied) > 1e-4f)
+		{
+			if (!Member.bTurnActive)
+			{
+				TurnTelemetryBegin(Member, Actor, GroupKey, MemberKey, CurrentYaw, TargetYaw, From, Rate);
+			}
+			TurnTelemetryRecord(Member, TargetYaw, NewYaw, Next, DeltaSeconds, Rate, Applied);
+			bOutTurned = true;
+		}
+		return bAdopted;
+	}
+
+	// Stationary substep continuation of the last actually adopted infantry move heading.
+	template <typename TMember>
+	bool AdvancePendingFacing(TMember& Member, AActor* Actor, const FName& GroupKey, const FName& MemberKey, float DeltaSeconds)
+	{
+		if (!Actor || !Member.bPendingFace || DeltaSeconds <= 0.0f)
+		{
+			return false;
+		}
+		const FRotator CurrentRot = Actor->GetActorRotation();
+		const float CurrentYaw = CurrentRot.Yaw;
+		if (FMath::Abs(FMath::FindDeltaAngleDegrees(CurrentYaw, Member.PendingFaceYaw)) <= 0.1f)
+		{
+			Member.bPendingFace = false;
+			if (Member.bTurnActive)
+			{
+				TurnTelemetryEnd(Member, Actor, TEXT("aligned"));
+			}
+			return false;
+		}
+		const float Rate = GetInfantryTurnRateDeg();
+		float Applied = 0.0f;
+		const float NewYaw = LimitTurnYaw(CurrentYaw, Member.PendingFaceYaw, Rate, DeltaSeconds, Applied);
+		if (FMath::Abs(Applied) <= 1e-4f)
+		{
+			return false;
+		}
+		const FVector Pos = Actor->GetActorLocation();
+		if (!Actor->SetActorLocationAndRotation(Pos, FRotator(CurrentRot.Pitch, NewYaw, CurrentRot.Roll), true))
+		{
+			return false;
+		}
+		if (!Member.bTurnActive)
+		{
+			TurnTelemetryBegin(Member, Actor, GroupKey, MemberKey, CurrentYaw, Member.PendingFaceYaw, Pos, Rate);
+		}
+		TurnTelemetryRecord(Member, Member.PendingFaceYaw, NewYaw, Pos, DeltaSeconds, Rate, Applied);
+		if (FMath::Abs(FMath::FindDeltaAngleDegrees(NewYaw, Member.PendingFaceYaw)) <= 0.1f)
+		{
+			Member.bPendingFace = false;
+			TurnTelemetryEnd(Member, Actor, TEXT("aligned"));
+		}
+		return true;
+	}
 
 	bool IsMovingOrderType(ERTSSquadOrderType Type)
 	{
@@ -155,6 +398,339 @@ namespace
 		OutFailure = ERTSSquadOrderResult::Accepted;
 		return true;
 	}
+
+	// ---- P8 native vehicle priority / infantry yield (only active while an armored vehicle exists) ----
+	// Hull half extents follow ARTSVehicleLabVehicle (196 x 147). 245 is the exact half-diagonal
+	// (sqrt(196^2 + 147^2)), so every rotated hull corner stays inside the static sweep circle.
+	constexpr double P8HullHalfLength = 196.0;
+	constexpr double P8HullHalfWidth = 147.0;
+	constexpr double P8VehicleBoundingRadius = 245.0;
+	constexpr double P8VehicleDoorGuardMargin = 10.0;
+	constexpr double P8InfantryHullMargin = 10.0;
+	constexpr double P8InfantryHullClearance = FRTSFormationPlanner::Radius + P8InfantryHullMargin;
+	constexpr double P8VehicleArrivalRadius = 24.0;
+	constexpr double P8VehicleSlotSeparation = P8VehicleBoundingRadius * 2.0 + 20.0;
+	constexpr double P8VehicleVsInfantrySeparation = P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 10.0;
+
+	struct FP8VehicleHull
+	{
+		TWeakObjectPtr<AActor> Actor;
+		FVector Center = FVector::ZeroVector;
+		float YawDeg = 0.0f;
+	};
+	using FP8HullList = TArray<FP8VehicleHull, TInlineAllocator<4>>;
+
+	struct FP8RestrictedZone
+	{
+		bool bActive = false;
+		FVector Center = FVector::ZeroVector;
+		double HalfX = 0.0;
+		double HalfY = 0.0;
+	};
+
+	struct FP8MoveLogState
+	{
+		TWeakObjectPtr<UWorld> World;
+		bool bSummaryLogged = false;
+		TMap<TWeakObjectPtr<AActor>, double> LastLogTime;
+		TMap<TWeakObjectPtr<AActor>, uint64> LastPlanSequence;
+	};
+	FP8MoveLogState GP8MoveLog;
+
+	void P8MoveLog(UWorld* World, const FString& Line)
+	{
+		if (!World)
+		{
+			return;
+		}
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+		UKismetSystemLibrary::PrintString(World, Line, false, true);
+#endif
+		UE_LOG(LogRTSSquadMovement, Warning, TEXT("%s"), *Line);
+	}
+
+	bool P8MoveLogAllowed(UWorld* World, const AActor* Actor, double Interval)
+	{
+		if (!World || !Actor)
+		{
+			return false;
+		}
+		if (GP8MoveLog.World.Get() != World)
+		{
+			GP8MoveLog = FP8MoveLogState{};
+			GP8MoveLog.World = World;
+		}
+		const double Now = FPlatformTime::Seconds();
+		const TWeakObjectPtr<AActor> ActorKey(const_cast<AActor*>(Actor));
+		double& Last = GP8MoveLog.LastLogTime.FindOrAdd(ActorKey);
+		if (Last > 0.0 && Now - Last < Interval)
+		{
+			return false;
+		}
+		Last = Now;
+		return true;
+	}
+
+	bool IsArmoredVehicleActor(const AActor* Actor)
+	{
+		const ARTSSelectionMember* Member = Cast<ARTSSelectionMember>(Actor);
+		return Member && Member->IsArmoredVehicle();
+	}
+
+	template <typename TGroup>
+	bool P8GroupIsVehicleOnly(const TGroup& Group)
+	{
+		bool bAny = false;
+		for (const auto& Pair : Group.Members)
+		{
+			const AActor* Actor = Pair.Value.Actor.Get();
+			if (!Actor)
+			{
+				continue;
+			}
+			if (!IsArmoredVehicleActor(Actor))
+			{
+				return false;
+			}
+			bAny = true;
+		}
+		return bAny;
+	}
+
+	template <typename TSquadMap>
+	void P8CollectVehicleHulls(const TSquadMap& Squads, FP8HullList& OutHulls)
+	{
+		OutHulls.Reset();
+		for (const auto& GroupPair : Squads)
+		{
+			for (const auto& MemberPair : GroupPair.Value.Members)
+			{
+				AActor* Actor = MemberPair.Value.Actor.Get();
+				const ARTSSelectionMember* Member = Cast<ARTSSelectionMember>(Actor);
+				if (Actor && Member && Member->IsArmoredVehicle() && !Actor->IsActorBeingDestroyed())
+				{
+					FP8VehicleHull& Hull = OutHulls.AddDefaulted_GetRef();
+					Hull.Actor = Actor;
+					Hull.Center = Actor->GetActorLocation();
+					Hull.YawDeg = Member->GetHullYawWorld();
+				}
+			}
+		}
+	}
+
+	double P8PointSignedDistanceToRect2D(const FVector& Point, const FVector& Center, double YawDeg, double HalfLength, double HalfWidth)
+	{
+		const FVector2D Local = FVector2D(Point.X - Center.X, Point.Y - Center.Y).GetRotated(-YawDeg);
+		const double QX = FMath::Abs(Local.X) - HalfLength;
+		const double QY = FMath::Abs(Local.Y) - HalfWidth;
+		const double OutX = FMath::Max(QX, 0.0);
+		const double OutY = FMath::Max(QY, 0.0);
+		return FMath::Sqrt(OutX * OutX + OutY * OutY) + FMath::Min(FMath::Max(QX, QY), 0.0);
+	}
+
+	double P8SegmentRectDistSq2D(const FVector& A, const FVector& B, const FVector& Center, double YawDeg, double HalfLength, double HalfWidth)
+	{
+		const double YawRad = FMath::DegreesToRadians(YawDeg);
+		const double C = FMath::Cos(YawRad);
+		const double S = FMath::Sin(YawRad);
+		const auto ToLocal = [&](const FVector& P) -> FVector2D
+		{
+			const double DX = P.X - Center.X;
+			const double DY = P.Y - Center.Y;
+			return FVector2D(DX * C + DY * S, -DX * S + DY * C);
+		};
+		const FVector2D LA = ToLocal(A);
+		const FVector2D LB = ToLocal(B);
+		const FVector2D D = LB - LA;
+		const double Origin[2] = {LA.X, LA.Y};
+		const double Delta[2] = {D.X, D.Y};
+		const double Extent[2] = {HalfLength, HalfWidth};
+		double TMin = 0.0, TMax = 1.0;
+		bool bIntersects = true;
+		for (int32 Axis = 0; Axis < 2 && bIntersects; ++Axis)
+		{
+			if (FMath::Abs(Delta[Axis]) < 1e-12)
+			{
+				if (Origin[Axis] < -Extent[Axis] || Origin[Axis] > Extent[Axis])
+				{
+					bIntersects = false;
+				}
+			}
+			else
+			{
+				double T1 = (-Extent[Axis] - Origin[Axis]) / Delta[Axis];
+				double T2 = (Extent[Axis] - Origin[Axis]) / Delta[Axis];
+				if (T1 > T2)
+				{
+					Swap(T1, T2);
+				}
+				TMin = FMath::Max(TMin, T1);
+				TMax = FMath::Min(TMax, T2);
+				if (TMin > TMax)
+				{
+					bIntersects = false;
+				}
+			}
+		}
+		if (bIntersects)
+		{
+			return 0.0;
+		}
+		const auto PointRectDistSq = [&](const FVector2D& P) -> double
+		{
+			const double CX = FMath::Clamp(P.X, -HalfLength, HalfLength);
+			const double CY = FMath::Clamp(P.Y, -HalfWidth, HalfWidth);
+			const double DX = P.X - CX;
+			const double DY = P.Y - CY;
+			return DX * DX + DY * DY;
+		};
+		const auto PointSegDistSq = [](const FVector2D& P, const FVector2D& S0, const FVector2D& S1) -> double
+		{
+			const FVector2D AB = S1 - S0;
+			const double LenSq = AB.SizeSquared();
+			const double T = LenSq > 1e-12 ? FMath::Clamp(FVector2D::DotProduct(P - S0, AB) / LenSq, 0.0, 1.0) : 0.0;
+			return FVector2D::DistSquared(P, S0 + AB * T);
+		};
+		double Best = FMath::Min(PointRectDistSq(LA), PointRectDistSq(LB));
+		const FVector2D Corners[4] = {FVector2D(HalfLength, HalfWidth), FVector2D(-HalfLength, HalfWidth), FVector2D(-HalfLength, -HalfWidth), FVector2D(HalfLength, -HalfWidth)};
+		for (const FVector2D& Corner : Corners)
+		{
+			Best = FMath::Min(Best, PointSegDistSq(Corner, LA, LB));
+		}
+		return Best;
+	}
+
+	double P8SegmentHullDistSq2D(const FVector& A, const FVector& B, const FP8VehicleHull& Hull)
+	{
+		return P8SegmentRectDistSq2D(A, B, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth);
+	}
+
+	FP8RestrictedZone P8MakeOutpostRestrictedZone(const UWorld* World)
+	{
+		FP8RestrictedZone Zone;
+		const URTSCombatSimulation* Combat = World ? World->GetSubsystem<URTSCombatSimulation>() : nullptr;
+		if (Combat && Combat->IsCampaignOutpostDoorActive())
+		{
+			const FRTSGarrisonSnapshot Snapshot = Combat->GetGarrisonSnapshot();
+			const double Inflate = P8VehicleBoundingRadius + P8VehicleDoorGuardMargin;
+			Zone.bActive = true;
+			Zone.Center = FVector(Snapshot.Center.X, Snapshot.Center.Y, 0.0);
+			Zone.HalfX = static_cast<double>(Snapshot.HalfWidth) + Inflate;
+			Zone.HalfY = static_cast<double>(Snapshot.HalfHeight) + Inflate;
+		}
+		return Zone;
+	}
+
+	bool P8PointInRestrictedZone(const FVector& Point, const FP8RestrictedZone& Zone)
+	{
+		return Zone.bActive && FMath::Abs(Point.X - Zone.Center.X) <= Zone.HalfX && FMath::Abs(Point.Y - Zone.Center.Y) <= Zone.HalfY;
+	}
+
+	double P8SegmentZoneDistSq2D(const FVector& A, const FVector& B, const FP8RestrictedZone& Zone)
+	{
+		if (!Zone.bActive)
+		{
+			return TNumericLimits<double>::Max();
+		}
+		return P8SegmentRectDistSq2D(A, B, Zone.Center, 0.0, Zone.HalfX, Zone.HalfY);
+	}
+
+	// Infantry planner query: original 130 cm defaults plus every vehicle hull (196 x 147 at current
+	// hull yaw) as a dynamic obstacle; ActualRadius already includes the planner margin.
+	FRTSFormationQuery P8MakeInfantryVehicleQuery(const FP8HullList& Hulls)
+	{
+		FRTSFormationQuery Query;
+		Query.DynamicObstacleTest = [Hulls](const FVector& From, const FVector& To, double ActualRadius) -> bool
+		{
+			const double RadiusSq = ActualRadius * ActualRadius;
+			for (const FP8VehicleHull& Hull : Hulls)
+			{
+				if (P8SegmentHullDistSq2D(From, To, Hull) < RadiusSq - 1e-6)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		return Query;
+	}
+
+	// Vehicle planner query: 245 cm conservative corner circle for static sweeps, other vehicles'
+	// hulls as dynamic obstacles and the B outpost/door footprint (inflated) as a hard no-drive zone.
+	FRTSFormationQuery P8MakeVehiclePlannerQuery(const AActor* Self, const FP8HullList& Hulls, const FP8RestrictedZone& Zone)
+	{
+		FRTSFormationQuery Query;
+		Query.Radius = P8VehicleBoundingRadius;
+		Query.DynamicObstacleTest = [Self, Hulls, Zone](const FVector& From, const FVector& To, double ActualRadius) -> bool
+		{
+			if (Zone.bActive && P8SegmentZoneDistSq2D(From, To, Zone) <= 0.0)
+			{
+				return true;
+			}
+			const double RadiusSq = ActualRadius * ActualRadius;
+			for (const FP8VehicleHull& Hull : Hulls)
+			{
+				if (Hull.Actor.Get() == Self)
+				{
+					continue;
+				}
+				if (P8SegmentHullDistSq2D(From, To, Hull) < RadiusSq - 1e-6)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		return Query;
+	}
+
+	bool P8HullsOverlap(const FVector& PosA, float YawA, const FVector& PosB, float YawB)
+	{
+		const double YawARad = FMath::DegreesToRadians(static_cast<double>(YawA));
+		const double YawBRad = FMath::DegreesToRadians(static_cast<double>(YawB));
+		const FVector2D Axes[4] = {
+			FVector2D(FMath::Cos(YawARad), FMath::Sin(YawARad)),
+			FVector2D(-FMath::Sin(YawARad), FMath::Cos(YawARad)),
+			FVector2D(FMath::Cos(YawBRad), FMath::Sin(YawBRad)),
+			FVector2D(-FMath::Sin(YawBRad), FMath::Cos(YawBRad))
+		};
+		const FVector2D CenterA(PosA.X, PosA.Y);
+		const FVector2D CenterB(PosB.X, PosB.Y);
+		for (const FVector2D& Axis : Axes)
+		{
+			const auto Project = [&](const FVector2D& Center, double YawRad) -> TPair<double, double>
+			{
+				const FVector2D F(FMath::Cos(YawRad), FMath::Sin(YawRad));
+				const FVector2D R(-F.Y, F.X);
+				const double Extent = P8HullHalfLength * FMath::Abs(FVector2D::DotProduct(F, Axis)) + P8HullHalfWidth * FMath::Abs(FVector2D::DotProduct(R, Axis));
+				const double Proj = FVector2D::DotProduct(Center, Axis);
+				return TPair<double, double>(Proj - Extent, Proj + Extent);
+			};
+			const TPair<double, double> PA = Project(CenterA, YawARad);
+			const TPair<double, double> PB = Project(CenterB, YawBRad);
+			if (PA.Value < PB.Key || PB.Value < PA.Key)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool P8VehicleOverlapsOther(const AActor* Self, const FVector& Pos, float YawDeg, const FP8HullList& Hulls)
+	{
+		for (const FP8VehicleHull& Hull : Hulls)
+		{
+			if (Hull.Actor.Get() == Self)
+			{
+				continue;
+			}
+			if (P8HullsOverlap(Pos, YawDeg, Hull.Center, Hull.YawDeg))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 }
 
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
@@ -194,6 +770,12 @@ bool URTSSquadMovementSubsystem::RegisterMember(AActor& Actor)
 	Group.Members.Add(Key).Actor = &Actor;
 	Membership.Add(&Actor, TPair<FName, FName>(GroupKey, Key));
 	Actor.OnEndPlay.AddUniqueDynamic(this, &URTSSquadMovementSubsystem::MemberEnded);
+	if (IsArmoredVehicleActor(&Actor))
+	{
+		const FVector VehicleLoc = Actor.GetActorLocation();
+		P8MoveLog(Actor.GetWorld(), FString::Printf(TEXT("[P8Move] register vehicle group=%s key=%s pos=(%.0f,%.0f) yaw=%.1f hull=%.0fx%.0f boundR=%.0f"),
+			*GroupKey.ToString(), *Key.ToString(), VehicleLoc.X, VehicleLoc.Y, Actor.GetActorRotation().Yaw, P8HullHalfLength * 2.0, P8HullHalfWidth * 2.0, P8VehicleBoundingRadius));
+	}
 	return true;
 }
 
@@ -235,6 +817,42 @@ void URTSSquadMovementSubsystem::RefreshMembers()
 		}
 	}
 	bDiscovered = true;
+}
+
+FRTSSquadOrcaResult URTSSquadMovementSubsystem::SolveOrcaStep(UWorld* World, const FRTSSquadOrcaRequest& Request)
+{
+	FRTSSquadOrcaResult Result;
+	if (!World)
+	{
+		return Result;
+	}
+	TArray<RTSNavLab::FOrcaNeighbor> Neighbors;
+	Neighbors.Reserve(Request.Neighbors.Num());
+	for (const FRTSSquadOrcaNeighbor& Source : Request.Neighbors)
+	{
+		RTSNavLab::FOrcaNeighbor& Neighbor = Neighbors.AddDefaulted_GetRef();
+		Neighbor.Pos = Source.Position;
+		Neighbor.Vel = Source.Velocity;
+		Neighbor.Responsibility = FMath::Clamp(Source.Responsibility, 0.0, 1.0);
+	}
+	FVector Solved = FVector::ZeroVector;
+	const RTSNavLab::EOrcaSolveStatus Status = RTSNavLab::SolveOrca(World, Request.Position, Request.PreferredVelocity,
+		Request.DeltaSeconds, Neighbors, Request.Radius, Request.TimeHorizon, Solved);
+	Result.bExecuted = true;
+	switch (Status)
+	{
+	case RTSNavLab::EOrcaSolveStatus::FeasibleChanged:
+		Result.Status = ERTSSquadOrcaStatus::FeasibleChanged;
+		break;
+	case RTSNavLab::EOrcaSolveStatus::Infeasible:
+		Result.Status = ERTSSquadOrcaStatus::Infeasible;
+		break;
+	default:
+		Result.Status = ERTSSquadOrcaStatus::FeasibleUnchanged;
+		break;
+	}
+	Result.Velocity = Result.Status == ERTSSquadOrcaStatus::Infeasible ? FVector::ZeroVector : Solved;
+	return Result;
 }
 
 FRTSSquadFeedback URTSSquadMovementSubsystem::Publish(FName Group, const FRTSSquadOrder& Order, EResult Result, FName Member)
@@ -381,7 +999,36 @@ FRTSSquadFeedback URTSSquadMovementSubsystem::SubmitOrder(FName Key, const FRTSS
 				break;
 			}
 		}
-		if (!bNearMemberLayer || !FRTSFormationPlanner::IsClear(*GetWorld(), Ground))
+		if (!bNearMemberLayer)
+		{
+			return Publish(Key, Requested, EResult::InvalidTarget);
+		}
+		bool bGroundClear = false;
+		if (P8GroupIsVehicleOnly(*Group))
+		{
+			// High-level guard: the B outpost / west door footprint is never a vehicle road.
+			const FP8RestrictedZone VehicleZone = P8MakeOutpostRestrictedZone(GetWorld());
+			if (P8PointInRestrictedZone(Ground, VehicleZone))
+			{
+				return Publish(Key, Requested, EResult::InvalidTarget);
+			}
+			bGroundClear = FRTSFormationPlanner::IsClear(*GetWorld(), Ground);
+		}
+		else
+		{
+			FP8HullList Hulls;
+			P8CollectVehicleHulls(Squads, Hulls);
+			if (!Hulls.IsEmpty())
+			{
+				const FRTSFormationQuery InfantryQuery = P8MakeInfantryVehicleQuery(Hulls);
+				bGroundClear = FRTSFormationPlanner::IsClear(*GetWorld(), Ground, InfantryQuery);
+			}
+			else
+			{
+				bGroundClear = FRTSFormationPlanner::IsClear(*GetWorld(), Ground);
+			}
+		}
+		if (!bGroundClear)
 		{
 			return Publish(Key, Requested, EResult::InvalidTarget);
 		}
@@ -565,6 +1212,7 @@ void URTSSquadMovementSubsystem::LockForTerminal()
 	}
 	ExitLanes.Reset();
 	MemberMotionProgress.Reset();
+	ResetRTSTurnDebugLog();
 	UE_LOG(LogRTSSquadMovement, Display, TEXT("Terminal lock: all active/pending/standby orders stopped"));
 }
 
@@ -620,6 +1268,34 @@ TArray<FRTSSquadMemberState> URTSSquadMovementSubsystem::GetMembers(FName Key) c
 		}
 	}
 	return States;
+}
+
+bool URTSSquadMovementSubsystem::HasGroup(FName Key) const
+{
+	return Squads.Contains(Key);
+}
+
+bool URTSSquadMovementSubsystem::RemoveEmptyGroupIfPristine(FName Key)
+{
+	const FGroup* Group = Squads.Find(Key);
+	if (!Group)
+	{
+		return false;
+	}
+	if (!Group->Members.IsEmpty() || Group->Active.IsSet() || Group->Pending.Num() > 0
+		|| Group->Center.IsSet() || Group->LastSequence != 0 || Group->Elapsed != 0.0f
+		|| Group->SpeedScale != 1.0f || Group->bTemporaryPause || Group->bTargetInvalid)
+	{
+		return false;
+	}
+	for (const TPair<TWeakObjectPtr<AActor>, TPair<FName, FName>>& Pair : Membership)
+	{
+		if (Pair.Value.Key == Key)
+		{
+			return false;
+		}
+	}
+	return Squads.Remove(Key) > 0;
 }
 
 FRTSSquadQueueSnapshot URTSSquadMovementSubsystem::GetQueueSnapshot(FName Key) const
@@ -705,6 +1381,10 @@ void URTSSquadMovementSubsystem::ClearMotion(FGroup& Group)
 	for (auto& Pair : Group.Members)
 	{
 		const auto Actor = Pair.Value.Actor;
+		if (Pair.Value.bTurnActive)
+		{
+			TurnTelemetryEnd(Pair.Value, Actor.Get(), TEXT("cleared"));
+		}
 		ExitLanes.Remove(Actor);
 		MemberMotionProgress.Remove(Actor);
 		Pair.Value = FMember{};
@@ -786,6 +1466,135 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 		}
 		return true;
 	}
+	if (P8GroupIsVehicleOnly(Group))
+	{
+		// Vehicle reservation: the destination itself must satisfy the 245 cm corner circle, other
+		// vehicles and the B outpost restriction zone; no exit lane or zipper is created for vehicles.
+		UWorld* VehicleWorld = GetWorld();
+		FP8HullList Hulls;
+		P8CollectVehicleHulls(Squads, Hulls);
+		FP8HullList OtherHulls;
+		for (const FP8VehicleHull& Hull : Hulls)
+		{
+			bool bOwnGroup = false;
+			for (const auto& OwnPair : Group.Members)
+			{
+				if (OwnPair.Value.Actor == Hull.Actor)
+				{
+					bOwnGroup = true;
+					break;
+				}
+			}
+			if (!bOwnGroup)
+			{
+				OtherHulls.Add(Hull);
+			}
+		}
+		const FP8RestrictedZone Zone = P8MakeOutpostRestrictedZone(VehicleWorld);
+		const FRTSFormationQuery VehicleQuery = P8MakeVehiclePlannerQuery(nullptr, OtherHulls, Zone);
+		FVector VehicleCentroid = FVector::ZeroVector;
+		for (FName MemberKey : MemberKeys)
+		{
+			if (const AActor* Actor = Group.Members.FindChecked(MemberKey).Actor.Get())
+			{
+				VehicleCentroid += Actor->GetActorLocation();
+			}
+		}
+		VehicleCentroid /= FMath::Max(1, MemberKeys.Num());
+		const FRTSSquadOrder& VehicleOrder = *Group.Active;
+		const FVector VehicleFacing = (VehicleOrder.Destination - VehicleCentroid).GetSafeNormal2D();
+		TArray<FVector> Reserved;
+		for (const auto& Pair : Squads)
+		{
+			if (Pair.Key == Key)
+			{
+				continue;
+			}
+			for (const auto& Other : Pair.Value.Members)
+			{
+				const AActor* Actor = Other.Value.Actor.Get();
+				if (!Actor)
+				{
+					continue;
+				}
+				if (Other.Value.Slot.IsSet())
+				{
+					Reserved.Add(*Other.Value.Slot);
+				}
+				Reserved.Add(Actor->GetActorLocation());
+			}
+		}
+		for (int32 Candidate = 0; Candidate < 41; ++Candidate)
+		{
+			const int32 Ring = Candidate ? 1 + (Candidate - 1) / 8 : 0;
+			const double Angle = (Candidate - 1) % 8 * UE_PI / 4.0;
+			FVector Center = VehicleOrder.Destination + FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0) * (Ring * 410.0);
+			if (!VehicleWorld || P8PointInRestrictedZone(Center, Zone)
+				|| !FRTSFormationPlanner::ProjectGround(*VehicleWorld, Center, 48.0, Center)
+				|| !FRTSFormationPlanner::IsClear(*VehicleWorld, Center, VehicleQuery))
+			{
+				continue;
+			}
+			TArray<FVector> Slots = FRTSFormationPlanner::MakeSlots(VehicleOrder.Formation, MemberKeys.Num(), Center, VehicleFacing);
+			bool bFits = Slots.Num() == MemberKeys.Num();
+			for (int32 I = 0; I < Slots.Num() && bFits; ++I)
+			{
+				FVector& Slot = Slots[I];
+				if (P8PointInRestrictedZone(Slot, Zone)
+					|| !FRTSFormationPlanner::ProjectGround(*VehicleWorld, Slot, 45.0, Slot)
+					|| !FRTSFormationPlanner::IsClear(*VehicleWorld, Slot, VehicleQuery)
+					|| FMath::Abs(Slot.Z - Center.Z) > FRTSFormationPlanner::MaxStep)
+				{
+					bFits = false;
+					break;
+				}
+				for (int32 J = I + 1; J < Slots.Num() && bFits; ++J)
+				{
+					if (FVector::DistSquared2D(Slots[I], Slots[J]) < FMath::Square(P8VehicleSlotSeparation))
+					{
+						bFits = false;
+					}
+				}
+				for (const FVector& R : Reserved)
+				{
+					if (FVector::DistSquared2D(R, Slot) < FMath::Square(P8VehicleVsInfantrySeparation))
+					{
+						bFits = false;
+						break;
+					}
+				}
+			}
+			if (!bFits)
+			{
+				continue;
+			}
+			Group.Center = Center;
+			for (int32 I = 0; I < MemberKeys.Num(); ++I)
+			{
+				FMember& Assigned = Group.Members.FindChecked(MemberKeys[I]);
+				Assigned.Slot = Slots[I];
+				Assigned.PriorityRank = I;
+			}
+			return true;
+		}
+		return false;
+	}
+	FP8HullList SlotHulls;
+	P8CollectVehicleHulls(Squads, SlotHulls);
+	const bool bSlotVehicles = !SlotHulls.IsEmpty();
+	FRTSFormationQuery SlotQuery;
+	if (bSlotVehicles)
+	{
+		SlotQuery = P8MakeInfantryVehicleQuery(SlotHulls);
+	}
+	const auto SlotIsClear = [&](const FVector& P) -> bool
+	{
+		return bSlotVehicles ? FRTSFormationPlanner::IsClear(*GetWorld(), P, SlotQuery) : FRTSFormationPlanner::IsClear(*GetWorld(), P);
+	};
+	const auto SlotCanStep = [&](const FVector& A, const FVector& B) -> bool
+	{
+		return bSlotVehicles ? FRTSFormationPlanner::CanStep(*GetWorld(), A, B, SlotQuery) : FRTSFormationPlanner::CanStep(*GetWorld(), A, B);
+	};
 	FVector Centroid = FVector::ZeroVector;
 	for (FName MemberKey : MemberKeys)
 	{
@@ -806,7 +1615,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 			continue;
 		}
 		// Detect flow from positions and orders, independent of which squad was selected first.
-		if (Order.Formation == ERTSFormation::Compact && !Facing.IsNearlyZero() && Pair.Value.Active.IsSet())
+		if (Order.Formation == ERTSFormation::Compact && !Facing.IsNearlyZero() && Pair.Value.Active.IsSet() && !P8GroupIsVehicleOnly(Pair.Value))
 		{
 			const FVector End = Pair.Value.Active->Destination;
 			const FVector Offset = End - Order.Destination;
@@ -860,7 +1669,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 		const double Angle = (Candidate - 1) % 8 * UE_PI / 4.0;
 		FVector Center = Order.Destination + FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0) * (Ring * 410.0);
 		if (OtherCenters.ContainsByPredicate([&](const FVector& Other) { return FVector::DistSquared2D(Other, Center) < FMath::Square(700.0); })
-			|| !FRTSFormationPlanner::ProjectGround(*GetWorld(), Center, 48.0, Center) || !FRTSFormationPlanner::IsClear(*GetWorld(), Center))
+			|| !FRTSFormationPlanner::ProjectGround(*GetWorld(), Center, 48.0, Center) || !SlotIsClear(Center))
 		{
 			continue;
 		}
@@ -869,7 +1678,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 		for (FVector& Slot : Slots)
 		{
 			if (Reserved.ContainsByPredicate([&](const FVector& Other) { return FVector::DistSquared2D(Other, Slot) < FMath::Square(335.0); })
-				|| !FRTSFormationPlanner::ProjectGround(*GetWorld(), Slot, 45.0, Slot) || !FRTSFormationPlanner::IsClear(*GetWorld(), Slot)
+				|| !FRTSFormationPlanner::ProjectGround(*GetWorld(), Slot, 45.0, Slot) || !SlotIsClear(Slot)
 				|| FMath::Abs(Slot.Z - Center.Z) > FRTSFormationPlanner::MaxStep)
 			{
 				bFits = false;
@@ -898,7 +1707,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 					: Inner + (Col - Split) * FRTSFormationPlanner::Spacing;
 				FVector Shoulder = Homes[I] + Across * (Lateral - FVector::DotProduct(Homes[I] - Center, Across));
 				if (!FRTSFormationPlanner::ProjectGround(*GetWorld(), Shoulder, 45.0, Shoulder)
-					|| !FRTSFormationPlanner::CanStep(*GetWorld(), Shoulder, Homes[I]) || !FRTSFormationPlanner::IsClear(*GetWorld(), Shoulder)
+					|| !SlotCanStep(Shoulder, Homes[I]) || !SlotIsClear(Shoulder)
 					|| Reserved.ContainsByPredicate([&](const FVector& R) { return FVector::DistSquared2D(R, Shoulder) < FMath::Square(335.0); }))
 				{
 					bHoldLane = false;
@@ -1018,7 +1827,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 				{
 					FVector Point = FMath::Lerp(Start, End, static_cast<double>(S) / Steps);
 					if (!FRTSFormationPlanner::ProjectGround(*GetWorld(), Point, 48.0, Point)
-						|| !FRTSFormationPlanner::CanStep(*GetWorld(), Prev, Point))
+						|| !SlotCanStep(Prev, Point))
 					{
 						return false;
 					}
@@ -1135,7 +1944,7 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 							|| (FVector::Dist2D(StartFeet, Route->MergePoint) > ArrivalDistance && !SegmentClear(StartFeet, Route->MergePoint))
 							|| !SegmentClear(Route->MergePoint, Route->Turn)
 							|| !SegmentClear(Route->Turn, NewSlot)
-							|| !FRTSFormationPlanner::CanStep(*GetWorld(), Route->Turn, NewSlot))
+							|| !SlotCanStep(Route->Turn, NewSlot))
 						{
 							bAssignValid = false;
 						}
@@ -1162,6 +1971,13 @@ bool URTSSquadMovementSubsystem::ReserveSlots(FName Key, FGroup& Group, const TA
 
 bool URTSSquadMovementSubsystem::IsHigherPriority(const FGroup& SelfGroup, const FMember& Self, const FGroup& OtherGroup, const FMember& Other) const
 {
+	// P8: an armored vehicle always outranks infantry (vehicles have priority; people yield).
+	const bool bSelfVehicle = IsArmoredVehicleActor(Self.Actor.Get());
+	const bool bOtherVehicle = IsArmoredVehicleActor(Other.Actor.Get());
+	if (bSelfVehicle != bOtherVehicle)
+	{
+		return bOtherVehicle;
+	}
 	const uint64 SelfSequence = SelfGroup.Active.IsSet() ? SelfGroup.Active->Sequence : MAX_uint64;
 	const uint64 OtherSequence = OtherGroup.Active.IsSet() ? OtherGroup.Active->Sequence : MAX_uint64;
 	if (SelfSequence != OtherSequence)
@@ -1175,6 +1991,14 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 {
 	AActor* Actor = Member.Actor.Get();
 	check(Actor && Member.Slot.IsSet() && Member.Path.IsValidIndex(Member.Waypoint));
+	bool bTurnedThisCall = false;
+	ON_SCOPE_EXIT
+	{
+		if (!bTurnedThisCall && Member.bTurnActive && !Member.bPendingFace)
+		{
+			TurnTelemetryEnd(Member, Actor, TEXT("stop"));
+		}
+	};
 	if (RTSNavLab::OrcaEnabled(GetWorld()))
 	{
 		RTSNavLab::CountOrcaMemberCall(GetWorld());
@@ -1198,9 +2022,29 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 		Member.bArrived = true;
 		Member.BestDistance = TNumericLimits<double>::Max();
 		Member.BlockedSeconds = Member.SideSeconds = 0;
+		if (!Member.bPendingFace)
+		{
+			TurnTelemetryEnd(Member, Actor, TEXT("arrived"));
+		}
 		return true;
 	}
 	UWorld& World = *GetWorld();
+	FP8HullList P8Hulls;
+	P8CollectVehicleHulls(Squads, P8Hulls);
+	const bool bP8HasVehicles = !P8Hulls.IsEmpty();
+	FRTSFormationQuery P8InfQuery;
+	if (bP8HasVehicles)
+	{
+		P8InfQuery = P8MakeInfantryVehicleQuery(P8Hulls);
+	}
+	const auto P8CanStep = [&](const FVector& A, const FVector& B) -> bool
+	{
+		return bP8HasVehicles ? FRTSFormationPlanner::CanStep(World, A, B, P8InfQuery) : FRTSFormationPlanner::CanStep(World, A, B);
+	};
+	const auto P8IsClear = [&](const FVector& P) -> bool
+	{
+		return bP8HasVehicles ? FRTSFormationPlanner::IsClear(World, P, P8InfQuery) : FRTSFormationPlanner::IsClear(World, P);
+	};
 	static TMap<TWeakObjectPtr<AActor>, float> DetourHoldMap;
 	float& DetourHold = DetourHoldMap.FindOrAdd(Actor);
 	DetourHold = FMath::Max(0.0f, DetourHold - DeltaTime);
@@ -1280,6 +2124,10 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 		Member.bArrived = !Member.Path.IsValidIndex(Member.Waypoint);
 		Member.BestDistance = TNumericLimits<double>::Max();
 		Member.BlockedSeconds = Member.SideSeconds = 0;
+		if (Member.bArrived && !Member.bPendingFace)
+		{
+			TurnTelemetryEnd(Member, Actor, TEXT("arrived"));
+		}
 		return true;
 	}
 	Member.BlockedSeconds += DeltaTime;
@@ -1292,6 +2140,8 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 	const FVector Right(-Forward.Y, Forward.X, 0);
 	Member.Heading = Forward;
 	const double Step = FMath::Min(Distance, Speed * FMath::Min(DeltaTime, MaxSimulationStep));
+	const FName SelfGroupKey = SelfMembership ? SelfMembership->Key : NAME_None;
+	const FName SelfMemberKey = SelfMembership ? SelfMembership->Value : NAME_None;
 	bool bBlockedByObstacle = false;
 	bool bBlockedByMoving = false;
 	bool bBlockedByStatic = false;
@@ -1307,10 +2157,29 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 			bBlockedByStatic = true;
 			return false;
 		}
+		if (bP8HasVehicles)
+		{
+			// Vehicles are movable walls: hull rectangle (with yaw) plus the 130 cm body radius and 10 cm margin.
+			for (const FP8VehicleHull& Hull : P8Hulls)
+			{
+				const double CurDist = P8PointSignedDistanceToRect2D(From, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth);
+				const double NewDist = P8PointSignedDistanceToRect2D(Next, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth);
+				if (NewDist < P8InfantryHullClearance && NewDist <= CurDist + 1e-6)
+				{
+					bBlockedByObstacle = true;
+					if (P8MoveLogAllowed(&World, Actor, 1.5))
+					{
+						P8MoveLog(&World, FString::Printf(TEXT("[P8Move] infantry yield group=%s member=%s pos=(%.0f,%.0f) hullClear=%.0f"),
+							SelfMembership ? *SelfMembership->Key.ToString() : TEXT("-"), SelfMembership ? *SelfMembership->Value.ToString() : *Actor->GetName(), From.X, From.Y, CurDist));
+					}
+					return false;
+				}
+			}
+		}
 		for (const auto& Pair : Membership)
 		{
 			const AActor* Other = Pair.Key.Get();
-			if (!Other || Other == Actor)
+			if (!Other || Other == Actor || IsArmoredVehicleActor(Other))
 			{
 				continue;
 			}
@@ -1339,7 +2208,13 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				return false;
 			}
 		}
-		return Actor->SetActorLocationAndRotation(Next, Direction.Rotation(), true);
+		bool bTurned = false;
+		const bool bAdopted = ApplyInfantryMoveWithTurn(Actor, Member, SelfGroupKey, SelfMemberKey, From, Next, Direction, DeltaTime, bTurned);
+		if (bAdopted && bTurned)
+		{
+			bTurnedThisCall = true;
+		}
+		return bAdopted;
 	};
 	const auto TryStep = [&](const FVector& Direction)
 	{
@@ -1391,7 +2266,8 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				continue;
 			}
 			const double NeighborDistance = FVector::Dist2D(From, OtherPos);
-			if (NeighborDistance > BodySeparation + 70.0 || NeighborDistance >= HigherDist)
+			const double P8NeighborLimit = IsArmoredVehicleActor(Other) ? (P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 60.0) : (BodySeparation + 70.0);
+			if (NeighborDistance > P8NeighborLimit || NeighborDistance >= HigherDist)
 			{
 				continue;
 			}
@@ -1460,6 +2336,11 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				{
 					const AActor* Other = Pair.Key.Get();
 					if (!Other || Other == Actor)
+					{
+						continue;
+					}
+					// P8: infantry never run reciprocal ORCA against armored vehicles; hulls are a hard wall.
+					if (IsArmoredVehicleActor(Other))
 					{
 						continue;
 					}
@@ -1557,6 +2438,11 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 					{
 						const AActor* Other = Pair.Key.Get();
 						if (!Other || Other == Actor)
+						{
+							continue;
+						}
+						// P8: infantry never run reciprocal ORCA against armored vehicles; hulls are a hard wall.
+						if (IsArmoredVehicleActor(Other))
 						{
 							continue;
 						}
@@ -1706,7 +2592,9 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				continue;
 			}
 			const double NeighborDistance = FVector::Dist2D(From, OtherPosition);
-			if (NeighborDistance > SteeringSeparation + 70.0 || !IsHigherPriority(SelfGroup, Member, *OtherGroup, *OtherMember))
+			const bool bP8OtherVehicle = IsArmoredVehicleActor(Other);
+			const double P8ConflictLimit = bP8OtherVehicle ? (P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 60.0) : (SteeringSeparation + 70.0);
+			if (NeighborDistance > P8ConflictLimit || !IsHigherPriority(SelfGroup, Member, *OtherGroup, *OtherMember))
 			{
 				continue;
 			}
@@ -1717,6 +2605,18 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 			}
 			if (OtherHeading.IsNearlyZero())
 			{
+				continue;
+			}
+			// P8: an approaching vehicle never becomes a same-lane leader to queue behind; step out of its lane sideways.
+			if (bP8OtherVehicle)
+			{
+				if (NeighborDistance < ConflictDistance)
+				{
+					bConflict = true;
+					ConflictDistance = NeighborDistance;
+					ConflictPosition = OtherPosition;
+					ConflictHeading = OtherHeading;
+				}
 				continue;
 			}
 			const FVector ToOther = (OtherPosition - From) * FVector(1, 1, 0);
@@ -1759,10 +2659,17 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 			const double Lateral = FVector::DotProduct((From - ConflictPosition) * FVector(1, 1, 0), LaneSide);
 			const int32 FirstSide = Lateral >= 0.0 ? 1 : -1;
 			const double SweepAngles[] = {0.0, 25.0, -25.0, 50.0, -50.0};
+			const double VehicleSweepAngles[] = {0.0, 25.0, -25.0, 50.0, -50.0, 75.0, -75.0, 100.0, -100.0};
+			const bool bConflictVehicle = P8Hulls.ContainsByPredicate([&](const FP8VehicleHull& Hull)
+			{
+				return FVector::DistSquared2D(Hull.Center, ConflictPosition) < 1.0;
+			});
+			const int32 SweepCount = bConflictVehicle ? UE_ARRAY_COUNT(VehicleSweepAngles) : UE_ARRAY_COUNT(SweepAngles);
 			for (int32 SideSign : {FirstSide, -FirstSide})
 			{
-				for (double Angle : SweepAngles)
+				for (int32 AngleIndex = 0; AngleIndex < SweepCount; ++AngleIndex)
 				{
+					const double Angle = bConflictVehicle ? VehicleSweepAngles[AngleIndex] : SweepAngles[AngleIndex];
 					const FVector Direction = (LaneSide * SideSign).RotateAngleAxis(Angle, FVector::UpVector);
 					if (TryStep(Direction))
 					{
@@ -1794,7 +2701,7 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 			{
 				FVector Point = FMath::Lerp(A, B, static_cast<double>(I) / Samples);
 				if (!FRTSFormationPlanner::ProjectGround(World, Point, FRTSFormationPlanner::MaxStep, Point)
-					|| !FRTSFormationPlanner::CanStep(World, Previous, Point))
+					|| !P8CanStep(Previous, Point))
 				{
 					return false;
 				}
@@ -1827,7 +2734,7 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				{
 					const double Radians = FMath::DegreesToRadians(static_cast<double>(Angle));
 					FVector Point = From + FVector(FMath::Cos(Radians), FMath::Sin(Radians), 0) * (BodySeparation * 0.75);
-					if (!FRTSFormationPlanner::ProjectGround(World, Point, 48.0, Point) || !FRTSFormationPlanner::IsClear(World, Point)
+					if (!FRTSFormationPlanner::ProjectGround(World, Point, 48.0, Point) || !P8IsClear(Point)
 						|| AvoidObstacles.ContainsByPredicate([&](const FVector& Other)
 						{
 							return FVector::DistSquared2D(Point, Other) < FMath::Square(BodySeparation - 0.5);
@@ -1849,8 +2756,13 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 					for (int32 Angle = 0; Angle < 360; Angle += 30)
 					{
 						const double Radians = FMath::DegreesToRadians(static_cast<double>(Angle));
-						FVector Point = Position + FVector(FMath::Cos(Radians), FMath::Sin(Radians), 0) * (BodySeparation + 12.0);
-						if (!FRTSFormationPlanner::ProjectGround(World, Point, 48.0, Point) || !FRTSFormationPlanner::IsClear(World, Point))
+						const bool bVehicleCenter = P8Hulls.ContainsByPredicate([&](const FP8VehicleHull& Hull)
+						{
+							return FVector::DistSquared2D(Hull.Center, Position) < 1.0;
+						});
+						const double NodeRadius = bVehicleCenter ? (P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 12.0) : (BodySeparation + 12.0);
+						FVector Point = Position + FVector(FMath::Cos(Radians), FMath::Sin(Radians), 0) * NodeRadius;
+						if (!FRTSFormationPlanner::ProjectGround(World, Point, 48.0, Point) || !P8IsClear(Point))
 						{
 							continue;
 						}
@@ -1986,7 +2898,8 @@ bool URTSSquadMovementSubsystem::AdvanceMember(FMember& Member, const FGroup& Se
 				continue;
 			}
 			const double NeighborDistance = FVector::Dist2D(From, Position);
-			if (NeighborDistance > BodySeparation + 120.0 || NeighborDistance >= Nearest)
+			const double P8YieldLimit = IsArmoredVehicleActor(Other) ? (P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 80.0) : (BodySeparation + 120.0);
+			if (NeighborDistance > P8YieldLimit || NeighborDistance >= Nearest)
 			{
 				continue;
 			}
@@ -2076,12 +2989,20 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 		return;
 	}
 	const float SpeedScale = Group.SpeedScale * GetGlobalSquadSpeedScale(this);
+	FP8HullList StandbyHulls;
+	P8CollectVehicleHulls(Squads, StandbyHulls);
+	const bool bStandbyVehicles = !StandbyHulls.IsEmpty();
 	struct FCorridor
 	{
 		FVector Pos = FVector::ZeroVector;
 		FVector Dir = FVector::ZeroVector;
 		FVector Right = FVector::ZeroVector;
 		double Length = 0.0;
+		double TriggerLateral = StandbyTriggerLateral;
+		double ClearLateral = StandbyClearLateral;
+		double BackExtend = BodySeparation * 0.6;
+		bool bVehicle = false;
+		TWeakObjectPtr<AActor> SourceActor;
 	};
 	struct FThreat
 	{
@@ -2091,6 +3012,8 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 		double SignedLateral = 0.0;
 		double Along = 0.0;
 		double Urgency = 1.e9;
+		bool bVehicle = false;
+		TWeakObjectPtr<AActor> SourceActor;
 	};
 	TArray<FCorridor, TInlineAllocator<18>> Corridors;
 	for (const TPair<FName, FGroup>& GroupPair : Squads)
@@ -2121,8 +3044,38 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 				continue;
 			}
 			const float OtherScale = OtherGroup.SpeedScale * GetGlobalSquadSpeedScale(this);
+			const bool bVehicleCorridor = IsArmoredVehicleActor(OtherActor);
 			const double Lookahead = FMath::Clamp(static_cast<double>(OtherGroup.Active->Speed * OtherScale) * 1.5 + BodySeparation, 480.0, 1250.0);
-			Corridors.Add({P, Dir, FVector(-Dir.Y, Dir.X, 0), Lookahead});
+			FCorridor Corridor;
+			Corridor.Pos = P;
+			Corridor.Dir = Dir;
+			Corridor.Right = FVector(-Dir.Y, Dir.X, 0);
+			Corridor.bVehicle = bVehicleCorridor;
+			Corridor.SourceActor = Other.Actor;
+			if (bVehicleCorridor)
+			{
+				if (Other.bTurnActive)
+				{
+					// Vehicle turning in place: hull corners sweep the 245 cm circle; widen the existing yield corridor to cover it.
+					Corridor.Length = Lookahead + P8VehicleBoundingRadius;
+					Corridor.TriggerLateral = P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 80.0;
+					Corridor.ClearLateral = P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 40.0;
+					Corridor.BackExtend = P8VehicleBoundingRadius + FRTSFormationPlanner::Radius + 20.0;
+				}
+				else
+				{
+					// Wider lateral corridor for the real hull (half width 147 + soldier radius 130) plus preview length for the hull front.
+					Corridor.Length = Lookahead + P8HullHalfLength;
+					Corridor.TriggerLateral = P8HullHalfWidth + FRTSFormationPlanner::Radius + 80.0;
+					Corridor.ClearLateral = P8HullHalfWidth + FRTSFormationPlanner::Radius + 40.0;
+					Corridor.BackExtend = P8HullHalfLength + FRTSFormationPlanner::Radius + 20.0;
+				}
+			}
+			else
+			{
+				Corridor.Length = Lookahead;
+			}
+			Corridors.Add(Corridor);
 		}
 	}
 	for (const FName MemberKey : SortedKeys(Group.Members))
@@ -2133,7 +3086,32 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 		{
 			continue;
 		}
+		if (IsArmoredVehicleActor(Actor))
+		{
+			// Vehicles never take standby yield/return steps at the infantry turn rate; they keep priority and hold position.
+			Member.bPendingFace = false;
+			if (Member.bTurnActive)
+			{
+				TurnTelemetryEnd(Member, Actor, TEXT("standby"));
+			}
+			continue;
+		}
 		const FVector Pos = Actor->GetActorLocation();
+		bool bStandbyTurned = false;
+		ON_SCOPE_EXIT
+		{
+			if (!bStandbyTurned)
+			{
+				if (Member.bPendingFace)
+				{
+					AdvancePendingFacing(Member, Actor, Key, MemberKey, DeltaTime);
+				}
+				if (Member.bTurnActive && !Member.bPendingFace)
+				{
+					TurnTelemetryEnd(Member, Actor, TEXT("standby"));
+				}
+			}
+		};
 		if (!Member.bStandbyInit)
 		{
 			Member.bStandbyInit = true;
@@ -2160,12 +3138,12 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 				}
 				const FVector Rel = (TestPos - C.Pos) * FVector(1, 1, 0);
 				const double Along = FVector::DotProduct(Rel, C.Dir);
-				if (Along < -BodySeparation * 0.6 || Along > C.Length)
+				if (Along < -C.BackExtend || Along > C.Length)
 				{
 					continue;
 				}
 				const double Signed = FVector::DotProduct(Rel, C.Right);
-				if (FMath::Abs(Signed) > StandbyTriggerLateral)
+				if (FMath::Abs(Signed) > C.TriggerLateral)
 				{
 					continue;
 				}
@@ -2178,6 +3156,8 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 					Best.SignedLateral = Signed;
 					Best.Along = Along;
 					Best.Urgency = Urgency;
+					Best.bVehicle = C.bVehicle;
+					Best.SourceActor = C.SourceActor;
 				}
 			}
 			return Best;
@@ -2189,10 +3169,22 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 			{
 				return false;
 			}
+			if (bStandbyVehicles)
+			{
+				for (const FP8VehicleHull& Hull : StandbyHulls)
+				{
+					const double CurDist = P8PointSignedDistanceToRect2D(From, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth);
+					const double NewDist = P8PointSignedDistanceToRect2D(Candidate, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth);
+					if (NewDist < P8InfantryHullClearance && NewDist <= CurDist + 1e-6)
+					{
+						return false;
+					}
+				}
+			}
 			for (const TPair<TWeakObjectPtr<AActor>, TPair<FName, FName>>& Pair : Membership)
 			{
 				const AActor* Other = Pair.Key.Get();
-				if (!Other || Other == Actor)
+				if (!Other || Other == Actor || IsArmoredVehicleActor(Other))
 				{
 					continue;
 				}
@@ -2227,7 +3219,13 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 			}
 			if (StepValid(Pos, Candidate))
 			{
-				return Actor->SetActorLocationAndRotation(Candidate, Dir.Rotation(), true);
+				bool bTurned = false;
+				const bool bAdopted = ApplyInfantryMoveWithTurn(Actor, Member, Key, MemberKey, Pos, Candidate, Dir, DeltaTime, bTurned);
+				if (bAdopted && bTurned)
+				{
+					bStandbyTurned = true;
+				}
+				return bAdopted;
 			}
 			return false;
 		};
@@ -2241,6 +3239,11 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 			if (!Threat.bHit)
 			{
 				continue;
+			}
+			if (Threat.bVehicle && P8MoveLogAllowed(World, Actor, 1.5))
+			{
+				P8MoveLog(World, FString::Printf(TEXT("[P8Move] standby yield group=%s member=%s pos=(%.0f,%.0f) vehicle=%s along=%.0f lateral=%.0f"),
+					*Key.ToString(), *MemberKey.ToString(), Pos.X, Pos.Y, Threat.SourceActor.IsValid() ? *Threat.SourceActor->GetName() : TEXT("?"), Threat.Along, Threat.SignedLateral));
 			}
 			int32 Side = 0;
 			if (FMath::Abs(Threat.SignedLateral) >= 12.0)
@@ -2305,12 +3308,12 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 					}
 					const FVector Rel = (Pos - C.Pos) * FVector(1, 1, 0);
 					const double Along = FVector::DotProduct(Rel, C.Dir);
-					if (Along < -BodySeparation * 0.6 || Along > C.Length)
+					if (Along < -C.BackExtend || Along > C.Length)
 					{
 						continue;
 					}
 					const double Lateral = FMath::Abs(FVector::DotProduct(Rel, C.Right));
-					if (Lateral < StandbyTriggerLateral && Lateral < StandbyClearLateral)
+					if (Lateral < C.TriggerLateral && Lateral < C.ClearLateral)
 					{
 						bNeedMore = true;
 						break;
@@ -2350,6 +3353,17 @@ void URTSSquadMovementSubsystem::AdvanceStandby(FName Key, FGroup& Group, float 
 				bHomeFree = false;
 			}
 			else
+			{
+				for (const FP8VehicleHull& Hull : StandbyHulls)
+				{
+					if (P8PointSignedDistanceToRect2D(HomeFeet, Hull.Center, Hull.YawDeg, P8HullHalfLength, P8HullHalfWidth) < P8InfantryHullClearance)
+					{
+						bHomeFree = false;
+						break;
+					}
+				}
+			}
+			if (bHomeFree)
 			{
 				for (const TPair<TWeakObjectPtr<AActor>, TPair<FName, FName>>& Pair : Membership)
 				{
@@ -2449,7 +3463,6 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 	}
 	const bool bOrderNavFallback = RTSNavLab::IsMode3ReplacedFallback(GetWorld(), Key, Group.Active->Sequence);
 	const bool bAllowOrderNav = RTSNavLab::NavEnabled(GetWorld()) && !bOrderNavFallback;
-	Group.Elapsed += DeltaTime;
 	if (Group.Elapsed >= Group.Active->TimeoutSeconds)
 	{
 		for (const auto& Pair : Group.Members)
@@ -2483,6 +3496,8 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		FinishOrder(Key, Group, EResult::TimedOut);
 		return;
 	}
+	const float ElapsedBeforeSubstep = Group.Elapsed;
+	Group.Elapsed += DeltaTime;
 	// P6 exterior outpost automatic west door: orders whose members must cross between the outpost interior and outside
 	// (EnterBuilding, leave/withdraw, R retreat, new orders) renew the open request and wait until fully open before planning paths.
 	if (URTSCombatSimulation* DoorCombat = GetWorld() ? GetWorld()->GetSubsystem<URTSCombatSimulation>() : nullptr)
@@ -2606,21 +3621,62 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		return MA.PriorityRank == MB.PriorityRank ? FNameLexicalLess()(A, B) : MA.PriorityRank < MB.PriorityRank;
 	});
 	bool bDone = true;
+	int32 UnfinishedMembers = 0;
+	int32 CreditedTurnMembers = 0;
+	float GroupTurnCreditSeconds = DeltaTime;
+	bool bAnyTranslation = false;
 	for (FName MemberKey : MoveKeys)
 	{
 		FMember& Member = Group.Members.FindChecked(MemberKey);
 		// Newly registered actors join the next command, not a formation already in flight.
 		if (Member.bArrived || !Member.Slot.IsSet())
 		{
+			if (Member.bArrived && Member.Actor.IsValid() && !IsArmoredVehicleActor(Member.Actor.Get()))
+			{
+				AdvancePendingFacing(Member, Member.Actor.Get(), Key, MemberKey, DeltaTime);
+			}
 			continue;
 		}
+		++UnfinishedMembers;
+		const bool bVehicleMember = IsArmoredVehicleActor(Member.Actor.Get());
+		FP8HullList MemberHulls;
+		P8CollectVehicleHulls(Squads, MemberHulls);
+		const FP8RestrictedZone MemberZone = bVehicleMember ? P8MakeOutpostRestrictedZone(GetWorld()) : FP8RestrictedZone{};
+		FRTSFormationQuery MemberQuery;
+		bool bUseMemberQuery = false;
+		if (bVehicleMember)
+		{
+			MemberQuery = P8MakeVehiclePlannerQuery(Member.Actor.Get(), MemberHulls, MemberZone);
+			bUseMemberQuery = true;
+		}
+		else if (!MemberHulls.IsEmpty())
+		{
+			MemberQuery = P8MakeInfantryVehicleQuery(MemberHulls);
+			bUseMemberQuery = true;
+		}
+		const auto QCanStep = [&](const FVector& A, const FVector& B) -> bool
+		{
+			return bUseMemberQuery ? FRTSFormationPlanner::CanStep(*GetWorld(), A, B, MemberQuery) : FRTSFormationPlanner::CanStep(*GetWorld(), A, B);
+		};
+		const auto QFindPath = [&](const FVector& A, const FVector& B, TArray<FVector>& OutPath, FRTSFormationPathStats* OutStats) -> bool
+		{
+			return bUseMemberQuery ? FRTSFormationPlanner::FindPath(*GetWorld(), A, B, OutPath, MemberQuery, OutStats) : FRTSFormationPlanner::FindPath(*GetWorld(), A, B, OutPath, FRTSFormationQuery(), OutStats);
+		};
+		const auto QNavPath = [&](const FVector& A, const FVector& B, TArray<FVector>& OutPath) -> bool
+		{
+			return RTSNavLab::TryBuildNavPath(*GetWorld(), A, B, OutPath, bUseMemberQuery ? &MemberQuery : nullptr);
+		};
+		const auto QNavCorridor = [&](const FVector& A, const TArray<FVector>& Corners, TArray<FVector>& OutPath) -> bool
+		{
+			return RTSNavLab::TryBuildNavCorridorPath(*GetWorld(), A, Corners, OutPath, bUseMemberQuery ? &MemberQuery : nullptr);
+		};
 		FMemberMotionProgress* PathProgress = Member.Actor.IsValid() ? &MemberMotionProgress.FindOrAdd(Member.Actor) : nullptr;
 		if (PathProgress)
 		{
 			PathProgress->RepathHold = FMath::Max(0.0f, PathProgress->RepathHold - DeltaTime);
 		}
 		const bool bWaypointBlocked = Member.Path.IsValidIndex(Member.Waypoint) && Member.Actor.IsValid() && PathProgress && PathProgress->RepathHold <= 0.0f
-			&& !FRTSFormationPlanner::CanStep(*GetWorld(), Member.Actor->GetActorLocation(), Member.Path[Member.Waypoint]);
+			&& !QCanStep(Member.Actor->GetActorLocation(), Member.Path[Member.Waypoint]);
 		if (Member.Path.IsEmpty() || Member.BlockedSeconds >= 2.0f || bWaypointBlocked)
 		{
 			if (PathBudget > 0 && (Member.Path.IsEmpty() || Member.BlockedSeconds >= 2.0f || !Member.bRetried || bWaypointBlocked))
@@ -2686,8 +3742,8 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 							if (FVector::DotProduct((Depart - StartFeet) * FVector(1, 1, 0), RouteAxis) > ArrivalDistance
 								&& FRTSFormationPlanner::ProjectGround(*GetWorld(), Depart, 48.0, Depart)
 								&& FRTSFormationPlanner::ProjectGround(*GetWorld(), Stage, 48.0, Stage)
-								&& FRTSFormationPlanner::CanStep(*GetWorld(), Depart, Stage)
-								&& FRTSFormationPlanner::CanStep(*GetWorld(), Stage, *Member.Slot))
+								&& QCanStep(Depart, Stage)
+								&& QCanStep(Stage, *Member.Slot))
 							{
 								bUseStaged = true;
 								StagedDepart = Depart;
@@ -2709,8 +3765,8 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 								bUseConverge = FRTSFormationPlanner::ProjectGround(*GetWorld(), Converge, 48.0, Converge)
 									&& FVector::DotProduct((Turn - Converge) * FVector(1, 1, 0), RouteAxis) > ArrivalDistance
 									&& FVector::Dist2D(StartFeet, Converge) > ArrivalDistance
-									&& FRTSFormationPlanner::CanStep(*GetWorld(), StartFeet, Converge)
-									&& FRTSFormationPlanner::CanStep(*GetWorld(), Converge, Turn);
+									&& QCanStep(StartFeet, Converge)
+									&& QCanStep(Converge, Turn);
 							}
 							ViaPoints.Add(bUseConverge ? Converge : MergePoint);
 						}
@@ -2726,14 +3782,14 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 						for (int32 I = 0; I < ViaPoints.Num() && bValidVia; ++I)
 						{
 							if (!FRTSFormationPlanner::ProjectGround(*GetWorld(), ViaPoints[I], 48.0, ViaPoints[I])
-								|| !FRTSFormationPlanner::CanStep(*GetWorld(), Prev, ViaPoints[I]))
+								|| !QCanStep(Prev, ViaPoints[I]))
 							{
 								bValidVia = false;
 								break;
 							}
 							Prev = ViaPoints[I];
 						}
-						if (bValidVia && !FRTSFormationPlanner::CanStep(*GetWorld(), Prev, *Member.Slot))
+						if (bValidVia && !QCanStep(Prev, *Member.Slot))
 						{
 							bValidVia = false;
 						}
@@ -2749,7 +3805,7 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 							if (bAllowOrderNav)
 							{
 								TArray<FVector> NavPath;
-								if (RTSNavLab::TryBuildNavCorridorPath(*GetWorld(), StartFeet, Member.Path, NavPath))
+								if (QNavCorridor(StartFeet, Member.Path, NavPath))
 								{
 									Member.Path = MoveTemp(NavPath);
 								}
@@ -2761,7 +3817,7 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 						FVector Turn = *Group.Center - Route->Axis * FRTSFormationPlanner::Spacing;
 						if (FVector::DotProduct(Turn - StartFeet, Route->Axis) > ArrivalDistance
 							&& FRTSFormationPlanner::ProjectGround(*GetWorld(), Turn, 48.0, Turn)
-							&& FRTSFormationPlanner::CanStep(*GetWorld(), Turn, *Member.Slot))
+							&& QCanStep(Turn, *Member.Slot))
 						{
 							bool bRouted = false;
 							if (bAllowOrderNav)
@@ -2770,13 +3826,13 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 								Corners.Add(Turn);
 								Corners.Add(*Member.Slot);
 								TArray<FVector> NavPath;
-								if (RTSNavLab::TryBuildNavCorridorPath(*GetWorld(), StartFeet, Corners, NavPath))
+								if (QNavCorridor(StartFeet, Corners, NavPath))
 								{
 									Member.Path = MoveTemp(NavPath);
 									bRouted = true;
 								}
 							}
-							if (!bRouted && FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, Turn, Member.Path))
+							if (!bRouted && QFindPath(StartFeet, Turn, Member.Path, nullptr))
 							{
 								Member.Path.Add(*Member.Slot);
 								bRouted = true;
@@ -2788,19 +3844,46 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 				if (!bViaLane)
 				{
 					bool bRouted = false;
+					bool bRouteNav = false;
+					FRTSFormationPathStats PlanStats;
 					if (bAllowOrderNav)
 					{
 						TArray<FVector> NavPath;
-						if (RTSNavLab::TryBuildNavPath(*GetWorld(), StartFeet, *Member.Slot, NavPath))
+						if (QNavPath(StartFeet, *Member.Slot, NavPath))
 						{
 							Member.Path = MoveTemp(NavPath);
 							bRouted = true;
+							bRouteNav = true;
 						}
 					}
-					if (!bRouted && !FRTSFormationPlanner::FindPath(*GetWorld(), StartFeet, *Member.Slot, Member.Path))
+					if (!bRouted && !QFindPath(StartFeet, *Member.Slot, Member.Path, &PlanStats))
 					{
+						if (bVehicleMember)
+						{
+							P8MoveLog(GetWorld(), FString::Printf(TEXT("[P8Move] vehicle nopath key=%s from=(%.0f,%.0f) to=(%.0f,%.0f) hullYaw=%.1f"),
+								*MemberKey.ToString(), StartFeet.X, StartFeet.Y, Member.Slot->X, Member.Slot->Y, Member.Actor.IsValid() ? Member.Actor->GetActorRotation().Yaw : 0.0f));
+						}
 						FinishOrder(Key, Group, EResult::NoPath, MemberKey);
 						return;
+					}
+					if (bRouted)
+					{
+						const uint64 PlanSequence = Group.Active.IsSet() ? Group.Active->Sequence : 0;
+						if (GP8MoveLog.World.Get() != GetWorld())
+						{
+							GP8MoveLog = FP8MoveLogState{};
+							GP8MoveLog.World = GetWorld();
+						}
+						uint64& LastPlanSeq = GP8MoveLog.LastPlanSequence.FindOrAdd(Member.Actor);
+						if (bVehicleMember || (bUseMemberQuery && LastPlanSeq != PlanSequence))
+						{
+							LastPlanSeq = PlanSequence;
+							const FVector PlanPos = Member.Actor.IsValid() ? Member.Actor->GetActorLocation() : FVector::ZeroVector;
+							P8MoveLog(GetWorld(), FString::Printf(TEXT("[P8Move] plan key=%s role=%s mode=%d way=%s pts=%d expanded=%d hullQuery=%d from=(%.0f,%.0f) slot=(%.0f,%.0f) yaw=%.1f"),
+								*MemberKey.ToString(), bVehicleMember ? TEXT("vehicle") : TEXT("infantry"), RTSNavLab::GetMode(GetWorld()),
+								bRouteNav ? TEXT("recast") : (PlanStats.bDirectLine ? TEXT("direct") : TEXT("astar")), Member.Path.Num(), PlanStats.ExpandedNodes,
+								bUseMemberQuery ? 1 : 0, PlanPos.X, PlanPos.Y, Member.Slot->X, Member.Slot->Y, Member.Actor.IsValid() ? Member.Actor->GetActorRotation().Yaw : 0.0f));
+						}
 					}
 				}
 			}
@@ -2809,6 +3892,10 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		{
 			AActor* MovingActor = Member.Actor.Get();
 			bool bHoldForMerge = false;
+			bool bMemberValidTurn = false;
+			bool bMemberTranslated = false;
+			bool bVehTurnProgress = false;
+			float VehTurnCreditSeconds = 0.0f;
 			if (MovingActor)
 			{
 				if (const FExitLane* MyLane = ExitLanes.Find(Member.Actor))
@@ -2904,12 +3991,237 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 				Member.bCoordinatedWait = true;
 				if (RTSNavLab::OrcaEnabled(GetWorld())) { RTSNavLab::CountOrcaBypassHold(GetWorld()); }
 			}
-			else { AdvanceMember(Member, Group, Group.Active->Speed * Group.SpeedScale * GetGlobalSquadSpeedScale(this), DeltaTime); }
+			else if (bVehicleMember && MovingActor)
+			{
+				// P8 vehicle: moves along the vehicle-sized path, turns its hull along the route, ignores
+				// soldiers (never brakes or steers for them), never uses ORCA, cannot clip WorldStatic,
+				// other vehicles or the B outpost/door restriction zone.
+				UWorld& VehicleWorld = *GetWorld();
+				const FVector VehFrom = MovingActor->GetActorLocation();
+				if (!Member.bVehTurnCreditAnchorSet)
+				{
+					Member.bVehTurnCreditAnchorSet = true;
+					Member.VehTurnCreditAnchor = VehFrom;
+				}
+				const float VehSpeed = Group.Active->Speed * Group.SpeedScale * GetGlobalSquadSpeedScale(this);
+				const uint64 VehSeq = Group.Active.IsSet() ? Group.Active->Sequence : 0;
+				const bool bWasArrived = Member.bArrived;
+				if (!bWasArrived && FVector::DistSquared2D(VehFrom, *Member.Slot) <= FMath::Square(ArrivalDistance)
+					&& FMath::Abs(VehFrom.Z - Member.Slot->Z) <= FRTSFormationPlanner::MaxStep)
+				{
+					Member.Waypoint = Member.Path.Num();
+					Member.bArrived = true;
+					Member.BlockedSeconds = Member.SideSeconds = 0;
+					TurnTelemetryEnd(Member, MovingActor, TEXT("arrived"));
+				}
+				else if (Member.Path.IsValidIndex(Member.Waypoint))
+				{
+					if (Member.bHasCorridorPrev && DeltaTime > 0.0f)
+					{
+						const FVector Velocity = (VehFrom - Member.CorridorPrev) / FMath::Max(DeltaTime, 0.001f);
+						Member.CorridorVel = FMath::Lerp(Member.CorridorVel, Velocity, FMath::Clamp(DeltaTime * 9.0f, 0.0f, 1.0f));
+					}
+					Member.CorridorPrev = VehFrom;
+					Member.bHasCorridorPrev = true;
+					while (Member.Path.IsValidIndex(Member.Waypoint))
+					{
+						const FVector Target = Member.Path[Member.Waypoint];
+						if (FVector::DistSquared2D(VehFrom, Target) <= FMath::Square(P8VehicleArrivalRadius) && FMath::Abs(VehFrom.Z - Target.Z) <= FRTSFormationPlanner::MaxStep)
+						{
+							++Member.Waypoint;
+							continue;
+						}
+						break;
+					}
+					if (!Member.Path.IsValidIndex(Member.Waypoint))
+					{
+						Member.bArrived = Member.Slot.IsSet() && FVector::DistSquared2D(VehFrom, *Member.Slot) <= FMath::Square(P8VehicleArrivalRadius * 2.0);
+						Member.BlockedSeconds = 0;
+						TurnTelemetryEnd(Member, MovingActor, TEXT("arrived"));
+					}
+					else
+					{
+						const FVector Target = Member.Path[Member.Waypoint];
+						const FVector Delta2D = (Target - VehFrom) * FVector(1, 1, 0);
+						const double VehDist = Delta2D.Size();
+						const FVector VehForward = VehDist > 1e-6 ? Delta2D / VehDist : MovingActor->GetActorForwardVector().GetSafeNormal2D();
+						Member.Heading = VehForward;
+						const double SubstepTime = FMath::Min(static_cast<double>(DeltaTime), static_cast<double>(MaxSimulationStep));
+						const float OldYaw = MovingActor->GetActorRotation().Yaw;
+						const float DesiredYaw = FMath::RadiansToDegrees(FMath::Atan2(VehForward.Y, VehForward.X));
+						const float TurnRate = GetVehicleTurnRateDeg();
+						float YawDelta = FMath::FindDeltaAngleDegrees(OldYaw, DesiredYaw);
+						if (FMath::Abs(FMath::Abs(YawDelta) - 180.0f) < 1e-3f)
+						{
+							YawDelta = 180.0f;
+						}
+						const float AbsYawDelta = FMath::Abs(YawDelta);
+						constexpr float VehicleFaceToleranceDeg = 0.1f;
+						bool bAligned = AbsYawDelta <= VehicleFaceToleranceDeg;
+						float NewYaw = OldYaw;
+						double RemainingTime = SubstepTime;
+						bool bVehBlocked = false;
+						bool bVehRotated = false;
+						if (!bAligned)
+						{
+							RemainingTime = 0.0;
+							if (AbsYawDelta <= TurnRate * static_cast<float>(SubstepTime))
+							{
+								NewYaw = FMath::UnwindDegrees(OldYaw + YawDelta);
+								RemainingTime = FMath::Max(0.0, SubstepTime - static_cast<double>(AbsYawDelta) / FMath::Max(static_cast<double>(TurnRate), 1e-3));
+								bAligned = true;
+							}
+							else
+							{
+								NewYaw = FMath::UnwindDegrees(OldYaw + FMath::Sign(YawDelta) * TurnRate * static_cast<float>(SubstepTime));
+							}
+							const bool bRotateClear = !P8PointInRestrictedZone(VehFrom, MemberZone)
+								&& FRTSFormationPlanner::IsClear(VehicleWorld, VehFrom, MemberQuery)
+								&& !P8VehicleOverlapsOther(MovingActor, VehFrom, NewYaw, MemberHulls);
+							if (bRotateClear && MovingActor->SetActorLocationAndRotation(VehFrom, FRotator(0.0f, NewYaw, 0.0f), true))
+							{
+								const float AppliedDelta = FMath::FindDeltaAngleDegrees(OldYaw, NewYaw);
+								bVehRotated = true;
+								bMemberValidTurn = true;
+								if (FMath::Abs(AppliedDelta) > 1e-4f)
+								{
+									if (!Member.bTurnActive)
+									{
+										TurnTelemetryBegin(Member, MovingActor, Key, MemberKey, OldYaw, DesiredYaw, VehFrom, TurnRate);
+									}
+									TurnTelemetryRecord(Member, DesiredYaw, NewYaw, VehFrom, static_cast<float>(SubstepTime), TurnRate, AppliedDelta);
+									const float RemainingAngle = FMath::Abs(FMath::FindDeltaAngleDegrees(NewYaw, DesiredYaw));
+									const float ProgressDeg = FMath::Max(0.0f, AbsYawDelta - RemainingAngle);
+									const float BudgetBefore = FMath::Max(0.0f, VehicleTurnCreditDeg - Member.VehTurnCreditUsedDeg);
+									if (ProgressDeg > 1e-3f && BudgetBefore > 1e-3f && TurnRate > 1e-3f)
+									{
+										const float CreditedDeg = FMath::Min(ProgressDeg, BudgetBefore);
+										Member.VehTurnCreditUsedDeg += CreditedDeg;
+										VehTurnCreditSeconds = FMath::Clamp(CreditedDeg / TurnRate, 0.0f, static_cast<float>(SubstepTime));
+										bVehTurnProgress = true;
+										if (IsRTSTurnDebugEnabled() && Member.VehTurnCreditUsedDeg >= VehicleTurnCreditDeg - 1e-3f && RTSTurnLogAllowed(MovingActor, 0.5))
+										{
+											UE_LOG(LogRTSSquadMovement, Warning, TEXT("[RTSTurn] credit-exhausted group=%s member=%s actor=%s usedDeg=%.1f angle=%.1f budget=%.2fs"),
+												*Key.ToString(), *MemberKey.ToString(), *MovingActor->GetName(), Member.VehTurnCreditUsedDeg, AbsYawDelta, VehicleTurnCreditDeg / TurnRate);
+										}
+									}
+								}
+								if (bAligned)
+								{
+									TurnTelemetryEnd(Member, MovingActor, TEXT("aligned"));
+								}
+							}
+							else
+							{
+								bVehBlocked = true;
+								NewYaw = OldYaw;
+								RemainingTime = 0.0;
+								TurnTelemetryEnd(Member, MovingActor, TEXT("blocked"));
+							}
+						}
+						if (!bVehBlocked && bAligned && RemainingTime > 1e-9 && VehDist > 1e-6)
+						{
+							const double MoveStep = FMath::Min(VehDist, static_cast<double>(VehSpeed) * RemainingTime);
+							if (MoveStep > 1e-6)
+							{
+								FVector Next = VehFrom + VehForward * MoveStep;
+								bool bMoveBlocked = false;
+								if (!FRTSFormationPlanner::ProjectGround(VehicleWorld, Next, FRTSFormationPlanner::MaxStep, Next)
+									|| P8PointInRestrictedZone(Next, MemberZone)
+									|| !FRTSFormationPlanner::CanStep(VehicleWorld, VehFrom, Next, MemberQuery)
+									|| P8VehicleOverlapsOther(MovingActor, Next, NewYaw, MemberHulls))
+								{
+									bMoveBlocked = true;
+								}
+								if (!bMoveBlocked)
+								{
+									if (!MovingActor->SetActorLocationAndRotation(Next, FRotator(0.0f, NewYaw, 0.0f), true))
+									{
+										bMoveBlocked = true;
+									}
+									else
+									{
+										bMemberTranslated = true;
+										if (FVector::Dist2D(Next, Member.VehTurnCreditAnchor) >= VehicleTurnCreditResetDistance)
+										{
+											Member.VehTurnCreditAnchor = Next;
+											Member.VehTurnCreditUsedDeg = 0.0f;
+										}
+										if (FVector::DistSquared2D(Next, *Member.Slot) <= FMath::Square(ArrivalDistance) && FMath::Abs(Next.Z - Member.Slot->Z) <= FRTSFormationPlanner::MaxStep)
+										{
+											Member.Waypoint = Member.Path.Num();
+											Member.bArrived = true;
+											Member.BlockedSeconds = 0;
+											TurnTelemetryEnd(Member, MovingActor, TEXT("arrived"));
+										}
+									}
+								}
+								if (bMoveBlocked)
+								{
+									bVehBlocked = true;
+								}
+							}
+						}
+						if (bMemberTranslated || (bVehRotated && bVehTurnProgress))
+						{
+							// Only translation or credited alignment-progress turning is progress; spinning cannot reset stall timers.
+							Member.BlockedSeconds = 0.0f;
+						}
+						else
+						{
+							Member.BlockedSeconds += DeltaTime;
+						}
+						if (VehDist < Member.BestDistance - 6.0)
+						{
+							Member.BestDistance = VehDist;
+						}
+						if (bVehBlocked && P8MoveLogAllowed(&VehicleWorld, MovingActor, 0.75))
+						{
+							P8MoveLog(&VehicleWorld, FString::Printf(TEXT("[P8Move] vehicle blocked key=%s pos=(%.0f,%.0f) yaw=%.1f target=(%.0f,%.0f) blocked=%.2f"),
+								*MemberKey.ToString(), VehFrom.X, VehFrom.Y, OldYaw, Target.X, Target.Y, Member.BlockedSeconds));
+						}
+					}
+				}
+				else
+				{
+					Member.bArrived = Member.Slot.IsSet() && FVector::DistSquared2D(VehFrom, *Member.Slot) <= FMath::Square(P8VehicleArrivalRadius * 2.0);
+					if (Member.bArrived)
+					{
+						TurnTelemetryEnd(Member, MovingActor, TEXT("arrived"));
+					}
+				}
+				if (!bWasArrived && Member.bArrived)
+				{
+					const FVector ArrivedLoc = MovingActor->GetActorLocation();
+					P8MoveLog(&VehicleWorld, FString::Printf(TEXT("[P8Move] vehicle arrived key=%s seq=%llu pos=(%.0f,%.0f) yaw=%.1f"),
+						*MemberKey.ToString(), static_cast<unsigned long long>(VehSeq), ArrivedLoc.X, ArrivedLoc.Y, MovingActor->GetActorRotation().Yaw));
+				}
+			}
+			else
+			{
+				const FVector InfFrom = MovingActor->GetActorLocation();
+				const float InfFromYaw = MovingActor->GetActorRotation().Yaw;
+				AdvanceMember(Member, Group, Group.Active->Speed * Group.SpeedScale * GetGlobalSquadSpeedScale(this), DeltaTime);
+				if (FVector::DistSquared(MovingActor->GetActorLocation(), InfFrom) <= 1e-6
+					&& FMath::Abs(FMath::FindDeltaAngleDegrees(InfFromYaw, MovingActor->GetActorRotation().Yaw)) <= 1e-4f)
+				{
+					AdvancePendingFacing(Member, MovingActor, Key, MemberKey, DeltaTime);
+				}
+			}
+			if (bVehTurnProgress && !bMemberTranslated)
+			{
+				++CreditedTurnMembers;
+				GroupTurnCreditSeconds = FMath::Min(GroupTurnCreditSeconds, VehTurnCreditSeconds);
+			}
+			if (bMemberTranslated)
+			{
+				bAnyTranslation = true;
+			}
 			if (MovingActor)
 			{
 				FMemberMotionProgress& Progress = MemberMotionProgress.FindOrAdd(MovingActor);
 				const FVector Location = MovingActor->GetActorLocation();
-				if (Member.bCoordinatedWait)
+				if (Member.bCoordinatedWait || (bMemberValidTurn && bVehTurnProgress))
 				{
 					Progress.bInit = true;
 					Progress.Anchor = Location;
@@ -2980,6 +4292,11 @@ void URTSSquadMovementSubsystem::AdvanceGroup(FName Key, FGroup& Group, float De
 		}
 		bDone &= Member.bArrived;
 	}
+	if (UnfinishedMembers > 0 && CreditedTurnMembers == UnfinishedMembers && !bAnyTranslation)
+	{
+		// Only finite alignment-progress turn credit is deducted from order timeout; replanning never resets it.
+		Group.Elapsed = FMath::Max(ElapsedBeforeSubstep, Group.Elapsed - FMath::Clamp(GroupTurnCreditSeconds, 0.0f, DeltaTime));
+	}
 	if (bDone && !bHoldingExit)
 	{
 		for (const auto& Unit : Group.Members) { ExitLanes.Remove(Unit.Value.Actor); }
@@ -3005,6 +4322,25 @@ void URTSSquadMovementSubsystem::Tick(float DeltaTime)
 	if (!bDiscovered)
 	{
 		RefreshMembers();
+	}
+	{
+		// One sparse summary per world when armored vehicles are present (never per frame).
+		FP8HullList LogHulls;
+		P8CollectVehicleHulls(Squads, LogHulls);
+		if (!LogHulls.IsEmpty() && (!GP8MoveLog.bSummaryLogged || GP8MoveLog.World.Get() != World))
+		{
+			GP8MoveLog = FP8MoveLogState{};
+			GP8MoveLog.World = World;
+			GP8MoveLog.bSummaryLogged = true;
+			FString Text = FString::Printf(TEXT("[P8Move] vehicles n=%d hull=%.0fx%.0f boundR=%.0f infantryClear=%.0f"),
+				LogHulls.Num(), P8HullHalfLength * 2.0, P8HullHalfWidth * 2.0, P8VehicleBoundingRadius, P8InfantryHullClearance);
+			for (const FP8VehicleHull& Hull : LogHulls)
+			{
+				const AActor* HullActor = Hull.Actor.Get();
+				Text += FString::Printf(TEXT(" [%s pos=(%.0f,%.0f) yaw=%.1f]"), HullActor ? *HullActor->GetName() : TEXT("?"), Hull.Center.X, Hull.Center.Y, Hull.YawDeg);
+			}
+			P8MoveLog(World, Text);
+		}
 	}
 	// Keep simulation movement and timeout accounting on the same bounded clock.
 	const int32 SubstepCount = FMath::Max(1, FMath::CeilToInt(DeltaTime / MaxSimulationStep));
@@ -3117,6 +4453,8 @@ void URTSSquadMovementSubsystem::ResetState()
 	Feedback.Reset();
 	ExitLanes.Reset();
 	MemberMotionProgress.Reset();
+	ResetRTSTurnDebugLog();
+	GP8MoveLog = FP8MoveLogState{};
 	GlobalSquadSpeedScales.Remove(this);
 	TerminalLockedSubsystems.Remove(this);
 	RTSNavLab::Reset(GetWorld());

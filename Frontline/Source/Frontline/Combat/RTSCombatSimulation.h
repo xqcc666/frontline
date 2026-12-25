@@ -523,6 +523,14 @@ enum class ERTSGarrisonRequestResult : uint8
 	InvalidDestination
 };
 
+/** P6 door-gated order wait state for C (cover) and R (retreat); plain C++, no reflection. */
+enum class ERTSDoorWaitType : uint8
+{
+	None,
+	Cover,
+	Retreat
+};
+
 /** Pure capture state for the B outpost building (shared by live update and RTS.GarrisonProbe). */
 struct FRTSGarrisonCaptureState
 {
@@ -576,6 +584,174 @@ struct FRTSGarrisonSnapshot
 	TArray<FRTSGarrisonSlotSnapshot> Slots;
 };
 
+/** P7 supply / replacement / reinforcement request rejection reasons (plain C++, no reflection). */
+enum class ERTSSupplyRequestResult : uint8
+{
+	Ok,
+	Disabled,
+	Paused,
+	Briefing,
+	Buffer,
+	Terminal,
+	NotHoldingB,
+	Contested,
+	InsufficientFunds,
+	InvalidGroup,
+	NotFriendlyGroup,
+	NoMembers,
+	RosterFull,
+	GroupBusy,
+	NotInAssemblyArea,
+	ReinforcementUsed,
+	SpawnBlocked
+};
+
+/** Read-only per-group supply view; roster cap is the fixed establishment (never inflated by replacements). */
+struct FRTSSupplyGroupSnapshot
+{
+	FName GroupKey = NAME_None;
+	int32 AliveCount = 0;
+	int32 RosterCap = 0;
+	int32 ReplacementsMade = 0;
+	bool bPresent = false;
+	FVector Centroid = FVector::ZeroVector;
+	float ExitDistance = 0.0f;
+	bool bInAssemblyArea = false;
+	bool bReplacementEligible = false;
+};
+
+/** Read-only P7 supply snapshot for HUD/AI; never contains hidden enemy identities or coordinates. */
+struct FRTSSupplySnapshot
+{
+	bool bEnabled = false;
+	bool bFrozen = false;
+	bool bFriendlyHoldsB = false;
+	bool bContested = false;
+	ERTSCaptureOwner BOwner = ERTSCaptureOwner::None;
+	int32 Balance = 0;
+	int32 InitialBalance = 10;
+	int32 MaxBalance = 100;
+	int32 IncomePerSecond = 2;
+	float IncomeAccumulator = 0.0f;
+	int32 ReplacementCost = 10;
+	int32 ReinforcementCost = 30;
+	int32 ReplacementUnits = 1;
+	int32 ReinforcementUnits = 3;
+	bool bReinforcementUsed = false;
+	bool bIncomeEligible = false;
+	bool bIncomeActive = false;
+	float AssemblyRadius = 1500.0f;
+	FVector ExitLocation = FVector::ZeroVector;
+	FName ReinforcementGroupKey = NAME_None;
+	int32 FriendlyAlive = 0;
+	int32 TotalIncomeEarned = 0;
+	int32 TotalReplacements = 0;
+	int32 TotalReinforcements = 0;
+	TArray<FRTSSupplyGroupSnapshot> Groups;
+};
+
+/** P7 supply production stop reason for HUD; coarse only, never exposes enemy identities/counts/positions. */
+enum class ERTSSupplyProductionStopReason : uint8
+{
+	None,
+	Disabled,
+	Frozen,
+	NotHoldingB,
+	Contested,
+	AtCap
+};
+
+/** P7 group state that blocks replacement, for HUD display. */
+enum class ERTSSupplyGroupBusyReason : uint8
+{
+	None,
+	Unregistered,
+	TerminalLocked,
+	Retreating,
+	WaitingDoor,
+	Garrisoned,
+	Moving,
+	QueuePending,
+	TemporaryPause,
+	Holding
+};
+
+/** Read-only P7 supply prediction status for HUD; never mutates state and never checks spawn collision. */
+struct FRTSSupplyRequestStatus
+{
+	bool bBusy = false;
+	bool bGarrisoned = false;
+	bool bWaitingDoor = false;
+	bool bRetreating = false;
+	bool bInAssemblyArea = false;
+	bool bIncomeActive = false;
+	ERTSSupplyGroupBusyReason BusyReason = ERTSSupplyGroupBusyReason::None;
+	ERTSSupplyProductionStopReason ProductionStopReason = ERTSSupplyProductionStopReason::None;
+	int32 Cost = 0;
+	int32 Balance = 0;
+	int32 AliveCount = 0;
+	int32 RosterCap = 0;
+	FString Notice;
+};
+
+/** Read-only P9 G2 infantry -> G7 armored support coordination snapshot (plain C++; no reflection; never exposes hidden unit data). */
+struct FRTSP9CoordSnapshot
+{
+	bool bEnabled = false;
+	bool bRequestActive = false;
+	bool bAccepted = false;
+	FName RequestedTargetKey = NAME_None;
+	FName AcceptedTargetKey = NAME_None;
+	FName RequestedReason = NAME_None;
+	FName LastReleaseReason = NAME_None;
+	float LastRequestTime = -1.0f;
+	float LastAcceptTime = -1.0f;
+	float LastReleaseTime = -1.0f;
+	float AcceptedSinceTime = -1.0f;
+	int32 RequestCount = 0;
+	int32 RepeatSuppressedCount = 0;
+	int32 AcceptCount = 0;
+	int32 AcceptRejectDebounceCount = 0;
+	int32 SwitchCount = 0;
+	int32 ReleaseCount = 0;
+	int32 InvalidRejects = 0;
+	int32 OutOfRangeRejects = 0;
+	int32 NoLosRejects = 0;
+	int32 FogRejects = 0;
+	int32 G2RetreatReleases = 0;
+	int32 VehicleLostReleases = 0;
+	int32 TargetLostReleases = 0;
+	int32 OtherReleases = 0;
+	int32 G2InfantryAlive = 0;
+	int32 G7TrustedAlive = 0;
+	bool bG2Retreating = false;
+	bool bG7Retreating = false;
+	bool bTargetVisibleToG2 = false;
+	bool bG2LocalSight = false;
+	bool bTargetVisibleToG7 = false;
+	bool bTargetInRange = false;
+	bool bTargetLineOfSight = false;
+	float TargetDistanceToG7 = 0.0f;
+	bool bCoordinatedSelectionActive = false;
+	FName CoordinatedShooterKey = NAME_None;
+	int32 G2NoAuthReleases = 0;
+	int32 SupportFireAttempts = 0;
+	int32 SupportShots = 0;
+	int32 SupportHits = 0;
+	float SupportDamageApplied = 0.0f;
+	int32 SupportKills = 0;
+	FName LastFireTargetKey = NAME_None;
+	float LastFireTime = -1.0f;
+	float LastFireDamage = 0.0f;
+};
+
+// P9 destination failure exclusion (real NoPath neighborhood cooldown); plain C++, shared by live dispatch and probe.
+struct FP9SquadFailureRecord
+{
+	FVector Location = FVector::ZeroVector;
+	float ExpiryTime = 0.0f;
+};
+
 /**
  * Original fictional energy-pulse combat authority.
  * All damage flows through one entry point; actors are referenced weakly and cleaned safely.
@@ -609,6 +785,8 @@ public:
 	ERTSCaptureEndReason GetCaptureEndReason() const { return CaptureEndReason; }
 	const FString& GetCaptureReason() const { return CaptureReason; }
 	FRTSCombatSnapshot GetSnapshot() const;
+	/** P9 read-only coordination snapshot for HUD/diagnostics/RTS.P9Probe; never mutates or exposes hidden units. */
+	FRTSP9CoordSnapshot GetP9CoordSnapshot() const;
 	// Read-only unit/squad queries for movement orders and HUD controllers; never mutate simulation state.
 	bool GetUnitInfo(FName UnitKey, ERTSCombatFaction& OutFaction, FName& OutGroupKey, bool& bOutAlive, FVector& OutLocation) const;
 	bool GetGroupFaction(FName GroupKey, ERTSCombatFaction& OutFaction) const;
@@ -663,6 +841,22 @@ public:
 	void RequestCampaignOutpostDoor(FName Requester);
 	bool IsCampaignOutpostDoorFullyOpen() const;
 	float GetCampaignOutpostDoorAlpha() const;
+	/** Which door-gated order (Cover / Retreat) for this group is currently waiting for the door to open. */
+	ERTSDoorWaitType GetGroupDoorWaitType(FName GroupKey) const;
+
+	// --- P7 supply / replacement / reinforcement backend (Test_Combat campaign mode 2 only; plain C++, no reflection) ---
+	/** N key: add 1 member (cost 10) to P02_Combat_G1/G3 (cap 6) or P02_Combat_G4 (cap 3) when B is held safely and the group is idle outside near the west exit. */
+	bool RequestReplacement(FName GroupKey, FString& OutNotice);
+	/** V key: one-time call-up of independent 3-member friendly group P02_Combat_G4 (cost 30) in the west staging area. */
+	bool RequestReinforcement(FString& OutNotice);
+	/** Read-only supply resource / request snapshot for HUD and diagnostics. */
+	FRTSSupplySnapshot GetSupplySnapshot() const;
+	/** HUD read-only prediction sharing the real EvaluateRequest/validation path; does not deduct, mutate or test spawn collision. */
+	ERTSSupplyRequestResult EvaluateSupplyRequestFromSnapshot(const FRTSSupplySnapshot& Snapshot, FName GroupKey, bool bReinforcement, FRTSSupplyRequestStatus* OutStatus = nullptr) const;
+	ERTSSupplyRequestResult EvaluateSupplyReplacementFromSnapshot(const FRTSSupplySnapshot& Snapshot, FName GroupKey, FRTSSupplyRequestStatus* OutStatus = nullptr) const;
+	ERTSSupplyRequestResult EvaluateSupplyReinforcementFromSnapshot(const FRTSSupplySnapshot& Snapshot, FRTSSupplyRequestStatus* OutStatus = nullptr) const;
+	/** Coarse B production stop reason derived from the current snapshot; never exposes enemy details. */
+	ERTSSupplyProductionStopReason GetSupplyProductionStopReason(const FRTSSupplySnapshot& Snapshot) const;
 
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(URTSCombatSimulation, STATGROUP_Tickables); }
@@ -710,6 +904,7 @@ private:
 		bool bAutoRetreatArmed = true;
 		bool bRetreating = false;
 		bool bManualRetreat = false;
+		bool bRetreatDoorPending = false;
 		ERTSCombatRetreatPhase RetreatPhase = ERTSCombatRetreatPhase::None;
 		float RetreatCooldown = 0.0f;
 		float SafeSeconds = 0.0f;
@@ -762,6 +957,7 @@ private:
 		bool bRecharging = false;
 		bool bTargetOccluded = false;
 		int32 TargetIndex = INDEX_NONE;
+		bool bP9SelectedTarget = false;
 		FName OccludedThreatKey;
 		int32 ShotsFired = 0;
 		int32 RechargeCycles = 0;
@@ -777,6 +973,12 @@ private:
 		float CoverLastIncomingDamageScale = 1.0f;
 		float CoverLastIncomingSuppressionScale = 1.0f;
 		int32 CoverProtectedHits = 0;
+	};
+
+	struct FGarrisonCoverWait
+	{
+		FName PreferredSegmentId = NAME_None;
+		uint64 LeaveSequence = 0;
 	};
 
 	struct FGarrisonState
@@ -808,9 +1010,27 @@ private:
 		uint8 DoorPhase = 0;
 		bool bDoorFogSynced = false;
 		TMap<FName, float> DoorRequests;
+		// Pending indoor C orders: group -> preserved preferred segment + tracked leave Move sequence.
+		TMap<FName, FGarrisonCoverWait> DoorCoverWait;
 		TMap<FName, FVector> DoorUnitPrevLocations;
 		int32 DoorCrossingsIn = 0;
 		int32 DoorCrossingsOut = 0;
+	};
+
+	struct FSupplyState
+	{
+		bool bEnabled = false;
+		int32 Balance = 10;
+		double IncomeAccumulator = 0.0;
+		int32 TotalIncomeEarned = 0;
+		bool bReinforcementUsed = false;
+		int32 TotalReplacements = 0;
+		int32 TotalReinforcements = 0;
+		TMap<FName, int32> ReplacementCounts;
+		float IncomeLogTimer = 0.0f;
+		int32 IncomeLogBaseBalance = 10;
+		bool bWasIncomeEligible = false;
+		bool bCapIncomeLogged = false;
 	};
 
 	void EmitEvent(ERTSCombatEventType Type, FName SourceKey, FName TargetKey, float Value, const FString& Text);
@@ -836,14 +1056,115 @@ private:
 	FSquadState& EnsureSquad(FName GroupKey, ERTSCombatFaction Faction);
 	int32 FindUnitIndexByKey(FName UnitKey) const;
 	int32 CountAliveInSquad(FName GroupKey) const;
+	// P8 helpers: role lookup from the registered actor, infantry-only establishment and vehicle turret tracking.
+	bool IsArmoredVehicleUnit(const FUnit& Unit) const;
+	bool IsAntiArmorUnit(const FUnit& Unit) const;
+	int32 CountAliveInfantry(ERTSCombatFaction Faction) const;
+	int32 CountAliveInfantryInGroup(FName GroupKey) const;
+	void UpdateVehicleTurrets();
 	void HandleSquadCasualty(FName GroupKey);
 	void UpdateSquadStates(float Dt);
 	void UpdateEnemyAI(float Dt, bool bAllowAcquire);
+	// P9 G2 infantry request -> G7 armored support helpers (Test_Combat only; plain C++, no reflection).
+	struct FP9CoordState
+	{
+		bool bRequestActive = false;
+		bool bAccepted = false;
+		FName RequestedTargetKey = NAME_None;
+		FName AcceptedTargetKey = NAME_None;
+		FName RequestedReason = NAME_None;
+		FName LastReleaseReason = NAME_None;
+		float LastRequestTime = -1.0f;
+		float LastAcceptTime = -1.0f;
+		float LastReleaseTime = -1.0f;
+		float AcceptedSinceTime = -1.0f;
+		float LastPublishTime = -1.0f;
+		int32 RequestCount = 0;
+		int32 RepeatSuppressedCount = 0;
+		int32 AcceptCount = 0;
+		int32 AcceptRejectDebounceCount = 0;
+		int32 SwitchCount = 0;
+		int32 ReleaseCount = 0;
+		int32 InvalidRejects = 0;
+		int32 OutOfRangeRejects = 0;
+		int32 NoLosRejects = 0;
+		int32 FogRejects = 0;
+		int32 G2RetreatReleases = 0;
+		int32 VehicleLostReleases = 0;
+		int32 TargetLostReleases = 0;
+		int32 OtherReleases = 0;
+		int32 G2NoAuthReleases = 0;
+		int32 AppliedShooterIndex = INDEX_NONE;
+		FName AppliedTargetKey = NAME_None;
+		uint64 LastRejectRequestSerial = 0;
+		uint64 RequestSerial = 0;
+		int32 SupportFireAttempts = 0;
+		int32 SupportShots = 0;
+		int32 SupportHits = 0;
+		float SupportDamageApplied = 0.0f;
+		int32 SupportKills = 0;
+		FName LastFireTargetKey = NAME_None;
+		float LastFireTime = -1.0f;
+		float LastFireDamage = 0.0f;
+	};
+	// P9 autonomous tactics state: one shared scheduler, per-group mission/debounce/order state (plain C++, no reflection).
+	struct FP9SquadDispatchState
+	{
+		FName GroupKey = NAME_None;
+		bool bLostLogged = false;
+		bool bRetreatLogged = false;
+		int32 InitialAlive = 0;
+		bool bHasDecision = false;
+		uint8 Role = 0; // 0 standby, 1 hold, 2 support, 3 flank
+		int32 FlankSide = 0;
+		FName DecisionReason = NAME_None;
+		FVector DesiredDestination = FVector::ZeroVector;
+		FVector ClaimedDestination = FVector::ZeroVector;
+		float CurrentScore = 0.0f;
+		float LastDecisionTime = -1000.0f;
+		float LastRoleChangeTime = -1000.0f;
+		int32 ReassignCount = 0;
+		bool bArrivedAtMission = false;
+		uint64 TrackedOrderSequence = 0;
+		uint64 LastForeignOrderSequence = 0;
+		uint8 TrackedRole = 0;
+		FVector TrackedDestination = FVector::ZeroVector;
+		FVector TrackedDesired = FVector::ZeroVector;
+		uint8 LastRejectResult = 255;
+		int32 AcceptCount = 0;
+		int32 FailCount = 0;
+		float NextActionTime = 0.0f;
+		float NextProgressLogTime = 0.0f;
+		FVector LastProgressCentroid = FVector::ZeroVector;
+		TArray<FName> SeenByPlayerUnits;
+		bool bClaimActive = false;
+		bool bRouteInvalid = false;
+		bool bNeedsReevaluation = false;
+		bool bTrackedIntermediate = false;
+		int32 ConsecutiveFailures = 0;
+		float ForcedStandbyUntil = 0.0f;
+		TArray<FP9SquadFailureRecord> DestinationFailures;
+	};
+	bool IsP9CoordEnabled() const;
+	void ResetP9State();
+	void P9Release(FName Reason, bool bLog);
+	bool EvaluateP9TargetForG7(FName TargetKey, int32* OutShooterIndex, uint8* OutEligibility, float* OutDistance) const;
+	bool IsP9TargetVisibleToActiveG2(int32 TargetIdx) const;
+	void P9ClearAppliedSelection();
+	void UpdateP9G2Publish(float Now, const FEnemyAIState& AI, const FVector& Centroid, bool bAllowAcquire);
+	void UpdateP9Acceptance(bool bAllowAcquire);
+	void ApplyP9ToTrustedG7Unit(int32 UnitIndex);
+	void UpdateP9SquadDispatch(float Dt, bool bAllowAcquire);
+	int32 CountAliveArmoredVehiclesInGroup(FName GroupKey) const;
 	void EmitEnemyAIEvent(FName GroupKey, FName TargetKey, float Value, const FString& Text);
 	void StopEnemyAIMovement(const TCHAR* Reason);
 	bool ComputeEnemyRallyPoint(const FSquadState& Squad, FVector& OutRally) const;
 	bool FindEnemyMoveDestination(const FVector& Desired, const FVector& Centroid, int32 AliveCount,
 		const TArray<FVector>& AvoidLocations, float AvoidRadius, FVector& OutDestination) const;
+	bool FindP9MoveDestination(FName GroupKey, const FVector& Desired, const FVector& Centroid, int32 AliveCount,
+		const TArray<FVector>& AvoidLocations, float AvoidRadius,
+		const TArray<FP9SquadFailureRecord>& FailureRecords, float FailureRadius,
+		int32 PathCheckBudget, FVector& OutDestination, bool& bOutIntermediate, int32& OutPathChecks) const;
 	void ApplySquadMovementScale(FSquadState& Squad);
 	float GetSquadFireIntervalScale(FName GroupKey) const;
 	bool IsSquadSafeNow(const FSquadState& Squad) const;
@@ -879,8 +1200,26 @@ private:
 	bool IsUnitGarrisonProtectedNow(const FUnit& Unit) const;
 	int32 CountGarrisonArrived() const;
 
+	void InitializeSupplyForScenario();
+	void ResetSupplyState();
+	void UpdateSupplyState(double DeltaSeconds);
+	bool IsSupplyFrozen() const;
+	bool IsBControlledSafely() const;
+	int32 GetSupplyFriendlyAliveCount() const;
+	bool ComputeGroupAliveCentroid(FName GroupKey, int32& OutAliveCount, FVector& OutCentroid) const;
+	bool IsGroupBusyForSupply(FName GroupKey) const;
+	bool IsGroupInSupplyAssemblyArea(FName GroupKey, int32& OutAliveCount, FVector& OutCentroid, float& OutExitDistance) const;
+	bool ValidateSupplySpawnBatch(int32 Count, TArray<FVector>& OutLocations, const FVector& ExitLocation) const;
+	bool SpawnSupplyMembers(FName GroupKey, int32 Count, int32 Cost, const TCHAR* Kind, FString& OutNotice);
+	void LogSupplyEvent(const TCHAR* Kind, const TCHAR* Result, FName GroupKey, int32 Before, int32 After, int32 AliveCount, const FString& Detail) const;
+
 	void UpdateCampaignOutpostDoor(float DeltaTime, bool bAdvance);
 	void SyncCampaignOutpostFog();
+	bool HasAliveMemberInsideCampaignOutpost(FName GroupKey) const;
+	bool HasOtherAliveMemberInsideCampaignOutpost(FName GroupKey) const;
+	void CancelCoverDoorWait(FName GroupKey, const TCHAR* Reason);
+	void CancelRetreatDoorWait(FSquadState& Squad, const TCHAR* Reason);
+	void CancelGroupDoorWaits(FName GroupKey, const TCHAR* Reason);
 
 	void ResetFogState();
 	void InitializeFogForScenario();
@@ -933,4 +1272,8 @@ private:
 	FRTSFogOfWarState FogState;
 	float FogRefreshAccumulator = 0.0f;
 	FGarrisonState Garrison;
+	FSupplyState Supply;
+	FP9CoordState P9;
+	TMap<FName, FP9SquadDispatchState> P9TacticsSquads;
+	float P9TacticsDecisionAccumulator = 0.0f;
 };

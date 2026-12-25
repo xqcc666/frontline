@@ -30,7 +30,17 @@ namespace
 		if (Key.EndsWith(TEXT("G1"))) { return CombatBlue; }
 		if (Key.EndsWith(TEXT("G3"))) { return CombatCyan; }
 		if (Key.EndsWith(TEXT("G2"))) { return CombatRed; }
+		if (Key.EndsWith(TEXT("G4"))) { return FLinearColor(1.0f, 0.76f, 0.34f, 1.0f); }
+		if (Key.EndsWith(TEXT("G5"))) { return CombatBlue; }
+		if (Key.EndsWith(TEXT("G6"))) { return FLinearColor(0.03f, 0.36f, 0.95f, 1.0f); }
+		if (Key.EndsWith(TEXT("G7"))) { return CombatRed; }
 		return Faction == ERTSCombatFaction::Enemy ? CombatRed : CombatCyan;
+	}
+
+	bool IsP8VehicleGroupKey(FName GroupKey)
+	{
+		const FString Key = GroupKey.ToString();
+		return Key.EndsWith(TEXT("G6")) || Key.EndsWith(TEXT("G7"));
 	}
 
 	const FRTSCombatUnitSnapshot* FindCombatUnit(const FRTSCombatSnapshot& Snapshot, FName Key)
@@ -263,6 +273,7 @@ namespace
 	float GQueueBottom = 0.f;
 	FBox2D GQueuePanelRect = FBox2D(ForceInit);
 	FBox2D GCommandPanelRect = FBox2D(ForceInit);
+	FBox2D GSupplyPanelRect = FBox2D(ForceInit);
 
 	// Single-player: keep only the last presented geometry, never unit data.
 	struct FTacticalMapLayout
@@ -723,6 +734,10 @@ namespace
 		if (Key.EndsWith(TEXT("G1"))) { return TEXT("G1 蓝队"); }
 		if (Key.EndsWith(TEXT("G3"))) { return TEXT("G3 青队"); }
 		if (Key.EndsWith(TEXT("G2"))) { return TEXT("G2 红队"); }
+		if (Key.EndsWith(TEXT("G4"))) { return TEXT("G4 增援"); }
+		if (Key.EndsWith(TEXT("G5"))) { return TEXT("G5 反甲"); }
+		if (Key.EndsWith(TEXT("G6"))) { return TEXT("G6 装甲车"); }
+		if (Key.EndsWith(TEXT("G7"))) { return TEXT("G7 装甲车"); }
 		return Key;
 	}
 
@@ -793,6 +808,98 @@ namespace
 		const float Y = Screen.Y;
 		HUD.DrawRect(FLinearColor(Ink.R, Ink.G, Ink.B, 0.74f), X - 4.0f * Scale, Y - 2.0f * Scale, TextW + 8.0f * Scale, TextH + 4.0f * Scale);
 		HUD.DrawText(Text, Color, X, Y, Font, Scale);
+	}
+
+	struct FHudEnemyGroupTagSpec
+	{
+		const TCHAR* Suffix;
+		const TCHAR* Label;
+		FLinearColor TextColor;
+		FLinearColor AccentColor;
+	};
+
+	// P9: one neutral callout per enemy squad (G8 / G9), anchored to a real visible living member only.
+	void DrawEnemyGroupTags(AHUD& HUD, const APlayerController& Player, const FRTSCombatSnapshot& Snapshot, const FHudFogInfo& Fog, int32 Width, int32 Height, float Scale, float TopSafeY)
+	{
+		UFont* Font = GEngine ? GEngine->GetLargeFont() : nullptr;
+		if (!Font || Width <= 0 || Height <= 0)
+		{
+			return;
+		}
+		const FHudEnemyGroupTagSpec Specs[] = {
+			{ TEXT("G8"), TEXT("G8"), FLinearColor(1.0f, 0.88f, 0.70f, 1.0f), FLinearColor(1.0f, 0.46f, 0.16f, 1.0f) },
+			{ TEXT("G9"), TEXT("G9"), FLinearColor(1.0f, 0.90f, 0.62f, 1.0f), FLinearColor(1.0f, 0.68f, 0.16f, 1.0f) },
+		};
+		const float TagScale = 0.72f * Scale;
+		const float BarStackH = 18.0f * Scale;
+		const float Margin = 8.0f * Scale;
+		TArray<FBox2D, TInlineAllocator<2>> Placed;
+		for (const FHudEnemyGroupTagSpec& Spec : Specs)
+		{
+			const FString Suffix(Spec.Suffix);
+			bool bFound = false;
+			FVector2D AnchorScreen = FVector2D::ZeroVector;
+			for (const FRTSCombatUnitSnapshot& Unit : Snapshot.Units)
+			{
+				if (!Unit.bAlive || Unit.Faction != ERTSCombatFaction::Enemy)
+				{
+					continue;
+				}
+				if (!Unit.GroupKey.ToString().EndsWith(Suffix))
+				{
+					continue;
+				}
+				if (!IsHudUnitVisible(Fog, Unit))
+				{
+					continue;
+				}
+				FVector2D Screen;
+				if (!Player.ProjectWorldLocationToScreen(Unit.Location + FVector(0.0, 0.0, 408.0), Screen))
+				{
+					continue;
+				}
+				if (Screen.X < 0.0f || Screen.Y < 0.0f || Screen.X > Width || Screen.Y > Height)
+				{
+					continue;
+				}
+				// Anchor to a visible member (lowest on screen keeps the callout away from the top HUD).
+				if (!bFound || Screen.Y > AnchorScreen.Y)
+				{
+					bFound = true;
+					AnchorScreen = Screen;
+				}
+			}
+			if (!bFound)
+			{
+				continue;
+			}
+			float TextW = 0.0f, TextH = 0.0f;
+			HUD.GetTextSize(Spec.Label, TextW, TextH, Font, TagScale);
+			const float X = FMath::Clamp(AnchorScreen.X - TextW * 0.5f, Margin, FMath::Max(Margin, Width - TextW - Margin));
+			float Y = AnchorScreen.Y - TextH - 12.0f * Scale;
+			if (Y < TopSafeY)
+			{
+				// Never cover the top HUD: drop the callout below the unit's bar stack instead.
+				Y = AnchorScreen.Y + BarStackH + 8.0f * Scale;
+			}
+			FBox2D Rect(FVector2D(X - 6.0f * Scale, Y - 4.0f * Scale), FVector2D(X + TextW + 6.0f * Scale, Y + TextH + 4.0f * Scale));
+			for (const FBox2D& Other : Placed)
+			{
+				if (Rect.Intersect(Other))
+				{
+					const float Shift = Other.Max.Y - Rect.Min.Y + 6.0f * Scale;
+					Y += Shift;
+					Rect = FBox2D(FVector2D(X - 6.0f * Scale, Y - 4.0f * Scale), FVector2D(X + TextW + 6.0f * Scale, Y + TextH + 4.0f * Scale));
+				}
+			}
+			if (Rect.Min.Y < TopSafeY || Rect.Max.Y > Height - 2.0f * Scale)
+			{
+				continue;
+			}
+			HUD.DrawRect(Spec.AccentColor, Rect.Min.X - 2.0f * Scale, Rect.Min.Y - 2.0f * Scale, Rect.GetSize().X + 4.0f * Scale, Rect.GetSize().Y + 4.0f * Scale);
+			DrawWorldTag(HUD, Font, Spec.Label, FVector2D(X, Y), Spec.TextColor, TagScale, false);
+			Placed.Add(Rect);
+		}
 	}
 
 	void DrawCombatCoverPoints(AHUD& HUD, const APlayerController& Player, const FRTSCombatSnapshot& Snapshot, const TArray<FName>& SelectedGroups, int32 Width, int32 Height, float Scale)
@@ -3343,6 +3450,11 @@ namespace
 				Hint = TEXT("操作：所选小队已无存活成员");
 				HintColor = CampWarn;
 			}
+			else if (IsP8VehicleGroupKey(Group))
+			{
+				Hint = TEXT("操作：装甲车辆不可进驻前哨站");
+				HintColor = CampMuted;
+			}
 			else if (Squad->bRetreating)
 			{
 				Hint = TEXT("操作：队伍撤退中 · 暂不可进驻");
@@ -3426,6 +3538,11 @@ namespace
 		{
 			X = GCommandPanelRect.Max.X + Gap;
 		}
+		if (Overlap(Chip, GSupplyPanelRect))
+		{
+			Y = GSupplyPanelRect.Max.Y + Gap;
+			Chip = FBox2D(FVector2D(X, Y), FVector2D(X + PanelW, Y + PanelH));
+		}
 		X = FMath::Clamp(X, Margin, FMath::Max(Margin, Width - PanelW - Margin));
 		Y = FMath::Clamp(Y, MinY, FMath::Max(MinY, Height - PanelH - Margin));
 
@@ -3455,6 +3572,417 @@ namespace
 		DrawCampBar(HUD, TextX, CursorY, InnerW, BarH, Progress / Goal, FillA, FillB, 1.0f);
 		CursorY += BarH + RowGap;
 		HUD.DrawText(Hint, HintColor, TextX, CursorY, Font, HintScale);
+	}
+
+	void DrawSupplyAssemblyGround(AHUD& HUD, const APlayerController& Player, UFont* Font, const FRTSSupplySnapshot& Supply, const FRTSGarrisonSnapshot& Garrison, int32 Width, int32 Height, float S)
+	{
+		const double Radius = static_cast<double>(Supply.AssemblyRadius);
+		if (Width <= 0 || Height <= 0 || Radius <= 1.0)
+		{
+			return;
+		}
+		const FVector Center(Supply.ExitLocation.X, Supply.ExitLocation.Y, Supply.ExitLocation.Z + 6.0);
+		const int32 Segments = 56;
+		TArray<FVector2D> Points;
+		TArray<FVector> RingWorld;
+		TArray<bool> bOnScreen;
+		Points.SetNum(Segments);
+		RingWorld.SetNum(Segments);
+		bOnScreen.SetNum(Segments);
+		for (int32 Index = 0; Index < Segments; ++Index)
+		{
+			const double Angle = 2.0 * PI * Index / Segments;
+			RingWorld[Index] = Center + FVector(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius, 0.0);
+			bOnScreen[Index] = Player.ProjectWorldLocationToScreen(RingWorld[Index], Points[Index]);
+		}
+		const auto InsideBuilding = [&Garrison](const FVector& World)
+		{
+			return Garrison.bEnabled && Garrison.HalfWidth > 0.0f && Garrison.HalfHeight > 0.0f
+				&& FMath::Abs(World.X - Garrison.Center.X) <= Garrison.HalfWidth + 1.0f
+				&& FMath::Abs(World.Y - Garrison.Center.Y) <= Garrison.HalfHeight + 1.0f;
+		};
+		const FLinearColor LineColor(CampCyan.R, CampCyan.G, CampCyan.B, 0.58f);
+		const FLinearColor DarkLine(Ink.R, Ink.G, Ink.B, 0.36f);
+		const float LineW = 1.5f * S;
+		const float DarkW = 3.2f * S;
+		for (int32 Index = 0; Index < Segments; ++Index)
+		{
+			if ((Index % 4) >= 2)
+			{
+				continue;
+			}
+			const int32 Next = (Index + 1) % Segments;
+			if (!bOnScreen[Index] || !bOnScreen[Next])
+			{
+				continue;
+			}
+			if (InsideBuilding(RingWorld[Index]) || InsideBuilding(RingWorld[Next]))
+			{
+				continue;
+			}
+			const FVector2D& A = Points[Index];
+			const FVector2D& B = Points[Next];
+			if ((A.X < -40.0f && B.X < -40.0f) || (A.X > Width + 40.0f && B.X > Width + 40.0f)
+				|| (A.Y < -40.0f && B.Y < -40.0f) || (A.Y > Height + 40.0f && B.Y > Height + 40.0f))
+			{
+				continue;
+			}
+			HUD.DrawLine(A.X, A.Y, B.X, B.Y, DarkLine, DarkW);
+			HUD.DrawLine(A.X, A.Y, B.X, B.Y, LineColor, LineW);
+		}
+		FVector2D ExitScreen;
+		if (!Player.ProjectWorldLocationToScreen(Supply.ExitLocation + FVector(0.0, 0.0, 12.0), ExitScreen))
+		{
+			return;
+		}
+		if (ExitScreen.X < -20.0f || ExitScreen.X > Width + 20.0f || ExitScreen.Y < -20.0f || ExitScreen.Y > Height + 20.0f)
+		{
+			return;
+		}
+		const float MarkerR = 8.0f * S;
+		const float MarkerThick = 1.7f * S;
+		DrawCombatRing(HUD, ExitScreen, MarkerR + 2.2f * S, FLinearColor(Ink.R, Ink.G, Ink.B, 0.66f), 4.0f * S, 16);
+		DrawCombatRing(HUD, ExitScreen, MarkerR, FLinearColor(CampMint.R, CampMint.G, CampMint.B, 0.92f), MarkerThick, 16);
+		HUD.DrawRect(CampMint, ExitScreen.X - 1.6f * S, ExitScreen.Y - 1.6f * S, 3.2f * S, 3.2f * S);
+		if (Font)
+		{
+			const FString Label = TEXT("补员集合");
+			const float LabelScale = 0.50f * S;
+			const FVector2D LabelSize = CampMeasure(HUD, Font, Label, LabelScale);
+			const float PadX = 4.0f * S;
+			const float PadY = 2.0f * S;
+			const float LabelW = LabelSize.X + 2.0f * PadX;
+			const float LabelH = LabelSize.Y + 2.0f * PadY;
+			const float LabelX = FMath::Clamp(ExitScreen.X - LabelW * 0.5f, 4.0f, FMath::Max(4.0f, Width - LabelW - 4.0f));
+			float LabelY = ExitScreen.Y - MarkerR - 8.0f * S - LabelH;
+			if (LabelY < 4.0f)
+			{
+				LabelY = ExitScreen.Y + MarkerR + 8.0f * S;
+			}
+			LabelY = FMath::Clamp(LabelY, 4.0f, FMath::Max(4.0f, Height - LabelH - 4.0f));
+			HUD.DrawRect(FLinearColor(Ink.R, Ink.G, Ink.B, 0.62f), LabelX, LabelY, LabelW, LabelH);
+			HUD.DrawRect(CampMint, LabelX, LabelY, 1.6f * S, LabelH);
+			HUD.DrawText(Label, FLinearColor(0.94f, 1.0f, 0.98f, 0.96f), LabelX + PadX, LabelY + PadY, Font, LabelScale);
+		}
+	}
+
+	void DrawSupplyPanel(AHUD& HUD, UFont* Font, const FRTSSupplySnapshot& Supply, const TArray<FName>& SelectedGroups, const APlayerController& Player, const URTSCombatSimulation* CombatSim, const FRTSGarrisonSnapshot& Garrison, int32 Width, int32 Height, float S)
+	{
+		GSupplyPanelRect = FBox2D(ForceInit);
+		if (!Font || !Supply.bEnabled || Width <= 0 || Height <= 0)
+		{
+			return;
+		}
+		struct FSupplyLine
+		{
+			FString Text;
+			FLinearColor Color;
+		};
+		TArray<FSupplyLine> Lines;
+		const FLinearColor TextColor(0.92f, 0.97f, 1.0f, 0.98f);
+		const FLinearColor BrightCyan = FMath::Lerp(CampCyan, FLinearColor::White, 0.18f);
+		const FLinearColor BrightGold = FMath::Lerp(CampGold, FLinearColor::White, 0.12f);
+
+		const FRTSSupplyGroupSnapshot* SelectedSupplyGroup = nullptr;
+		if (SelectedGroups.Num() == 1)
+		{
+			for (const FRTSSupplyGroupSnapshot& Group : Supply.Groups)
+			{
+				if (Group.GroupKey == SelectedGroups[0])
+				{
+					SelectedSupplyGroup = &Group;
+					break;
+				}
+			}
+		}
+		if (SelectedSupplyGroup && Supply.bFriendlyHoldsB && SelectedSupplyGroup->AliveCount < SelectedSupplyGroup->RosterCap)
+		{
+			DrawSupplyAssemblyGround(HUD, Player, Font, Supply, Garrison, Width, Height, S);
+		}
+
+		const ERTSSupplyProductionStopReason StopReason = CombatSim
+			? CombatSim->GetSupplyProductionStopReason(Supply)
+			: ERTSSupplyProductionStopReason::Disabled;
+		FString IncomeText;
+		FLinearColor IncomeColor = CampMuted;
+		switch (StopReason)
+		{
+		case ERTSSupplyProductionStopReason::None:
+			if (Supply.bIncomeActive)
+			{
+				IncomeText = FString::Printf(TEXT("+%d/秒"), Supply.IncomePerSecond);
+				IncomeColor = CampMint;
+			}
+			else
+			{
+				IncomeText = TEXT("等待收益");
+				IncomeColor = CampMuted;
+			}
+			break;
+		case ERTSSupplyProductionStopReason::AtCap:
+			IncomeText = TEXT("已满");
+			IncomeColor = CampGold;
+			break;
+		case ERTSSupplyProductionStopReason::Frozen:
+			IncomeText = TEXT("暂停");
+			IncomeColor = CampMuted;
+			break;
+		case ERTSSupplyProductionStopReason::NotHoldingB:
+			IncomeText = TEXT("先占B");
+			IncomeColor = CampWarn;
+			break;
+		case ERTSSupplyProductionStopReason::Contested:
+			IncomeText = TEXT("争夺中");
+			IncomeColor = CampWarn;
+			break;
+		case ERTSSupplyProductionStopReason::Disabled:
+		default:
+			IncomeText = TEXT("停产");
+			IncomeColor = CampMuted;
+			break;
+		}
+
+		const FString HeaderText = FString::Printf(TEXT("补给  %d/%d"), Supply.Balance, Supply.MaxBalance);
+
+		// N replacement line: live selected roster, fee, and prediction-driven short status.
+		const FName SelectedKey = SelectedGroups.Num() == 1 ? SelectedGroups[0] : NAME_None;
+		FRTSSupplyRequestStatus ReplaceStatus;
+		const ERTSSupplyRequestResult ReplaceResult = CombatSim
+			? CombatSim->EvaluateSupplyReplacementFromSnapshot(Supply, SelectedKey, &ReplaceStatus)
+			: ERTSSupplyRequestResult::Disabled;
+		const int32 ReplaceCost = ReplaceStatus.Cost > 0 ? ReplaceStatus.Cost : Supply.ReplacementCost;
+		const int32 ReplaceShortfall = FMath::Max(0, ReplaceCost - Supply.Balance);
+		FString ReplaceState;
+		FLinearColor ReplaceStateColor = CampMuted;
+		if (SelectedGroups.Num() != 1)
+		{
+			ReplaceState = SelectedGroups.Num() > 1
+				? FString::Printf(TEXT("已选%d队·需单选"), SelectedGroups.Num())
+				: FString(TEXT("需单选"));
+		}
+		else
+		{
+			switch (ReplaceResult)
+			{
+			case ERTSSupplyRequestResult::Ok:
+				ReplaceState = TEXT("可用");
+				ReplaceStateColor = BrightCyan;
+				break;
+			case ERTSSupplyRequestResult::NotHoldingB:
+				ReplaceState = TEXT("先占B");
+				ReplaceStateColor = CampWarn;
+				break;
+			case ERTSSupplyRequestResult::Contested:
+				ReplaceState = TEXT("B争夺中");
+				ReplaceStateColor = CampWarn;
+				break;
+			case ERTSSupplyRequestResult::InsufficientFunds:
+				ReplaceState = FString::Printf(TEXT("缺%d"), ReplaceShortfall);
+				ReplaceStateColor = CampWarn;
+				break;
+			case ERTSSupplyRequestResult::RosterFull:
+				ReplaceState = TEXT("满编");
+				ReplaceStateColor = CampGold;
+				break;
+			case ERTSSupplyRequestResult::GroupBusy:
+				if (ReplaceStatus.bGarrisoned || ReplaceStatus.BusyReason == ERTSSupplyGroupBusyReason::Garrisoned)
+				{
+					ReplaceState = TEXT("驻扎·按B撤出");
+					ReplaceStateColor = CampGold;
+				}
+				else if (ReplaceStatus.bRetreating || ReplaceStatus.BusyReason == ERTSSupplyGroupBusyReason::Retreating)
+				{
+					ReplaceState = TEXT("撤退中");
+					ReplaceStateColor = CampWarn;
+				}
+				else
+				{
+					ReplaceState = TEXT("等待到达");
+					ReplaceStateColor = CampGold;
+				}
+				break;
+			case ERTSSupplyRequestResult::NotInAssemblyArea:
+				ReplaceState = TEXT("等待到达");
+				ReplaceStateColor = CampGold;
+				break;
+			case ERTSSupplyRequestResult::NoMembers:
+				ReplaceState = TEXT("无存活");
+				ReplaceStateColor = CampWarn;
+				break;
+			case ERTSSupplyRequestResult::NotFriendlyGroup:
+				ReplaceState = TEXT("仅友军");
+				ReplaceStateColor = CampWarn;
+				break;
+			case ERTSSupplyRequestResult::Paused:
+				ReplaceState = TEXT("已暂停");
+				ReplaceStateColor = CampMuted;
+				break;
+			case ERTSSupplyRequestResult::Briefing:
+			case ERTSSupplyRequestResult::Buffer:
+				ReplaceState = TEXT("未开放");
+				ReplaceStateColor = CampMuted;
+				break;
+			case ERTSSupplyRequestResult::Terminal:
+				ReplaceState = TEXT("已结束");
+				ReplaceStateColor = CampMuted;
+				break;
+			case ERTSSupplyRequestResult::InvalidGroup:
+			case ERTSSupplyRequestResult::Disabled:
+			default:
+				ReplaceState = TEXT("不可用");
+				ReplaceStateColor = CampMuted;
+				break;
+			}
+		}
+		if (IsP8VehicleGroupKey(SelectedKey))
+		{
+			ReplaceState = TEXT("车辆不补员");
+			ReplaceStateColor = CampMuted;
+		}
+		FString ReplaceText = FString::Printf(TEXT("N 补员 %d人 -%d"), Supply.ReplacementUnits, ReplaceCost);
+		if (SelectedSupplyGroup)
+		{
+			FString ShortName = SelectedSupplyGroup->GroupKey.ToString();
+			ShortName.RemoveFromStart(TEXT("P02_Combat_"));
+			ReplaceText += FString::Printf(TEXT(" · %s %d/%d"), *ShortName, SelectedSupplyGroup->AliveCount, SelectedSupplyGroup->RosterCap);
+		}
+		ReplaceText += FString::Printf(TEXT(" · %s"), *ReplaceState);
+
+		// V reinforcement line: fee, shortfall/used state and live G4 headcount.
+		const FRTSSupplyGroupSnapshot* G4Group = nullptr;
+		for (const FRTSSupplyGroupSnapshot& Group : Supply.Groups)
+		{
+			if (!Supply.ReinforcementGroupKey.IsNone() && Group.GroupKey == Supply.ReinforcementGroupKey)
+			{
+				G4Group = &Group;
+				break;
+			}
+		}
+		const int32 G4Alive = G4Group ? G4Group->AliveCount : 0;
+		const int32 G4Cap = G4Group ? G4Group->RosterCap : Supply.ReinforcementUnits;
+		FRTSSupplyRequestStatus ReinforceStatus;
+		const ERTSSupplyRequestResult ReinforceResult = CombatSim
+			? CombatSim->EvaluateSupplyReinforcementFromSnapshot(Supply, &ReinforceStatus)
+			: ERTSSupplyRequestResult::Disabled;
+		const int32 ReinforceCost = ReinforceStatus.Cost > 0 ? ReinforceStatus.Cost : Supply.ReinforcementCost;
+		const int32 ReinforceShortfall = FMath::Max(0, ReinforceCost - Supply.Balance);
+		FString ReinforceState;
+		FLinearColor ReinforceStateColor = CampMuted;
+		switch (ReinforceResult)
+		{
+		case ERTSSupplyRequestResult::Ok:
+			ReinforceState = TEXT("可用");
+			ReinforceStateColor = BrightGold;
+			break;
+		case ERTSSupplyRequestResult::ReinforcementUsed:
+			ReinforceState = TEXT("已用");
+			ReinforceStateColor = CampMuted;
+			break;
+		case ERTSSupplyRequestResult::NotHoldingB:
+			ReinforceState = TEXT("先占B");
+			ReinforceStateColor = CampWarn;
+			break;
+		case ERTSSupplyRequestResult::Contested:
+			ReinforceState = TEXT("B争夺中");
+			ReinforceStateColor = CampWarn;
+			break;
+		case ERTSSupplyRequestResult::InsufficientFunds:
+			ReinforceState = FString::Printf(TEXT("缺%d"), ReinforceShortfall);
+			ReinforceStateColor = CampWarn;
+			break;
+		case ERTSSupplyRequestResult::RosterFull:
+			ReinforceState = TEXT("满编");
+			ReinforceStateColor = CampGold;
+			break;
+		case ERTSSupplyRequestResult::Paused:
+			ReinforceState = TEXT("已暂停");
+			ReinforceStateColor = CampMuted;
+			break;
+		case ERTSSupplyRequestResult::Briefing:
+		case ERTSSupplyRequestResult::Buffer:
+			ReinforceState = TEXT("未开放");
+			ReinforceStateColor = CampMuted;
+			break;
+		case ERTSSupplyRequestResult::Terminal:
+			ReinforceState = TEXT("已结束");
+			ReinforceStateColor = CampMuted;
+			break;
+		default:
+			ReinforceState = TEXT("不可用");
+			ReinforceStateColor = CampMuted;
+			break;
+		}
+		const FString ReinforceText = FString::Printf(TEXT("V 增援 %d人 -%d · %s · G4 %d/%d"),
+			Supply.ReinforcementUnits, ReinforceCost, *ReinforceState, G4Alive, G4Cap);
+
+		Lines.Add({ReplaceText, ReplaceStateColor});
+		Lines.Add({ReinforceText, ReinforceStateColor});
+
+		const float PadX = 11.0f * S;
+		const float PadY = 8.0f * S;
+		const float RowGap = 3.0f * S;
+		const float Lead = 5.0f * S;
+		const float MaxInnerW = FMath::Max(150.0f * S, FMath::Min(Width * 0.46f, 640.0f * S) - 2.0f * PadX - Lead);
+		float HeaderScale = 0.76f * S;
+		float LineScale = 0.58f * S;
+		float MaxLineW = 0.0f;
+		for (const FSupplyLine& Line : Lines)
+		{
+			MaxLineW = FMath::Max(MaxLineW, CampMeasure(HUD, Font, Line.Text, LineScale).X);
+		}
+		if (MaxLineW > MaxInnerW)
+		{
+			LineScale *= MaxInnerW / MaxLineW;
+		}
+		FVector2D HeaderSize = CampMeasure(HUD, Font, HeaderText, HeaderScale);
+		const FVector2D IncomeSize = CampMeasure(HUD, Font, IncomeText, LineScale);
+		const float HeaderBudget = FMath::Max(80.0f * S, MaxInnerW - IncomeSize.X - 18.0f * S);
+		if (HeaderSize.X > HeaderBudget)
+		{
+			HeaderScale *= HeaderBudget / HeaderSize.X;
+			HeaderSize = CampMeasure(HUD, Font, HeaderText, HeaderScale);
+		}
+		float InnerW = FMath::Max(HeaderSize.X + IncomeSize.X + 18.0f * S, 210.0f * S);
+		float LineH = 0.0f;
+		for (const FSupplyLine& Line : Lines)
+		{
+			const FVector2D Size = CampMeasure(HUD, Font, Line.Text, LineScale);
+			InnerW = FMath::Max(InnerW, Size.X);
+			LineH = FMath::Max(LineH, Size.Y);
+		}
+		const float BarH = 4.0f * S;
+		const float PanelW = InnerW + Lead + 2.0f * PadX;
+		const float PanelH = 2.0f * PadY + HeaderSize.Y + RowGap + BarH + RowGap + LineH * Lines.Num() + RowGap * (Lines.Num() - 1);
+		const float CountScale = FMath::Clamp(Height / 740.0f, 0.95f, 1.8f);
+		const float Margin = 8.0f * S;
+		const float MinX = 18.0f * CountScale;
+		const float DefaultY = 78.0f * CountScale;
+		float X = MinX;
+		float Y = GCommandPanelRect.bIsValid ? GCommandPanelRect.Max.Y + 8.0f * S : DefaultY;
+		X = FMath::Clamp(X, Margin, FMath::Max(Margin, Width - PanelW - Margin));
+		const float MaxY = FMath::Max(Margin, Height - PanelH - 108.0f * S);
+		Y = FMath::Clamp(Y, Margin, MaxY);
+
+		GSupplyPanelRect = FBox2D(FVector2D(X, Y), FVector2D(X + PanelW, Y + PanelH));
+		HUD.DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.30f), X + 2.0f * S, Y + 3.0f * S, PanelW, PanelH);
+		HUD.DrawRect(CampNavy, X, Y, PanelW, PanelH);
+		HUD.DrawRect(FLinearColor(CampCyan.R, CampCyan.G, CampCyan.B, 0.95f), X, Y, 3.5f * S, PanelH);
+		HUD.DrawRect(FLinearColor(CampGold.R, CampGold.G, CampGold.B, 0.70f), X, Y, PanelW, 1.5f * S);
+		HUD.DrawRect(FLinearColor(CampCyan.R, CampCyan.G, CampCyan.B, 0.10f), X, Y, PanelW, HeaderSize.Y + 2.0f * RowGap);
+
+		const float TextX = X + PadX + Lead;
+		float CursorY = Y + PadY;
+		HUD.DrawText(HeaderText, TextColor, TextX, CursorY, Font, HeaderScale);
+		HUD.DrawText(IncomeText, IncomeColor, X + PanelW - PadX - IncomeSize.X, CursorY + (HeaderSize.Y - IncomeSize.Y) * 0.5f, Font, LineScale);
+		CursorY += HeaderSize.Y + RowGap;
+		const float FillPct = Supply.MaxBalance > 0 ? static_cast<float>(Supply.Balance) / static_cast<float>(Supply.MaxBalance) : 0.0f;
+		DrawCampBar(HUD, TextX, CursorY, InnerW, BarH, FillPct, FLinearColor(0.06f, 0.46f, 1.0f), CampGold, 1.0f);
+		CursorY += BarH + RowGap;
+		for (const FSupplyLine& Line : Lines)
+		{
+			HUD.DrawText(Line.Text, Line.Color, TextX, CursorY, Font, LineScale);
+			CursorY += LineH + RowGap;
+		}
 	}
 
 	void DrawCampaignHUD(AHUD& HUD, const APlayerController& Player, const FRTSCombatSnapshot& Snapshot, const TArray<FRTSCombatEvent>& Events, const TArray<FName>& SelectedGroups, const FRTSCombatTuning& Tuning, int32 Width, int32 Height)
@@ -3512,17 +4040,24 @@ namespace
 			HUD.DrawRect(EnergyColor, UnitBarX, UnitBarY + HealthHeight + BarGap, BarWidth * EnergyPct, EnergyHeight);
 		}
 
+		DrawEnemyGroupTags(HUD, Player, Snapshot, Fog, Width, Height, S, 190.0f * S);
 		DrawCombatCoverPoints(HUD, Player, Snapshot, SelectedGroups, Width, Height, S);
 
-		int32 G1Alive = 0, G1Total = 0, G2Alive = 0, G2Total = 0, G3Alive = 0, G3Total = 0;
+		int32 G1Alive = 0, G1Total = 0, G2Alive = 0, G2Total = 0, G3Alive = 0, G3Total = 0, G4Alive = 0, G4Total = 0;
+		int32 G5Alive = 0, G5Total = 0, G6Alive = 0, G6Total = 0, G7Alive = 0, G7Total = 0, G8Alive = 0, G8Total = 0, G9Alive = 0, G9Total = 0;
 		for (const FRTSCombatUnitSnapshot& Unit : Snapshot.Units)
 		{
 			const FString Key = Unit.GroupKey.ToString();
 			if (Key.EndsWith(TEXT("G1"))) { ++G1Total; if (Unit.bAlive) { ++G1Alive; } }
 			else if (Key.EndsWith(TEXT("G2"))) { ++G2Total; if (Unit.bAlive) { ++G2Alive; } }
 			else if (Key.EndsWith(TEXT("G3"))) { ++G3Total; if (Unit.bAlive) { ++G3Alive; } }
+			else if (Key.EndsWith(TEXT("G4"))) { ++G4Total; if (Unit.bAlive) { ++G4Alive; } }
+			else if (Key.EndsWith(TEXT("G5"))) { ++G5Total; if (Unit.bAlive) { ++G5Alive; } }
+			else if (Key.EndsWith(TEXT("G6"))) { ++G6Total; if (Unit.bAlive) { ++G6Alive; } }
+			else if (Key.EndsWith(TEXT("G7"))) { ++G7Total; if (Unit.bAlive) { ++G7Alive; } }
+			else if (Key.EndsWith(TEXT("G8"))) { ++G8Total; if (Unit.bAlive) { ++G8Alive; } }
+			else if (Key.EndsWith(TEXT("G9"))) { ++G9Total; if (Unit.bAlive) { ++G9Alive; } }
 			else if (Unit.Faction == ERTSCombatFaction::Enemy) { ++G2Total; if (Unit.bAlive) { ++G2Alive; } }
-			else { ++G3Total; if (Unit.bAlive) { ++G3Alive; } }
 		}
 		struct FCampPanelLine
 		{
@@ -3540,17 +4075,35 @@ namespace
 		{
 			const int32 VisibleG2 = FogGroupCount(Fog.VisibleByGroup, TEXT("G2"));
 			const int32 LostG2 = FogGroupCount(Fog.LostByGroup, TEXT("G2"));
+			const int32 VisibleG7 = FogGroupCount(Fog.VisibleByGroup, TEXT("G7"));
+			const int32 LostG7 = FogGroupCount(Fog.LostByGroup, TEXT("G7"));
+			const int32 VisibleG8 = FogGroupCount(Fog.VisibleByGroup, TEXT("G8"));
+			const int32 LostG8 = FogGroupCount(Fog.LostByGroup, TEXT("G8"));
+			const int32 VisibleG9 = FogGroupCount(Fog.VisibleByGroup, TEXT("G9"));
+			const int32 LostG9 = FogGroupCount(Fog.LostByGroup, TEXT("G9"));
 			Lines.Add({FString::Printf(TEXT("友方 %d/%d    敌方 可见 %d · 失联 %d"), Snapshot.FriendlyAlive, Snapshot.FriendlyTotal, Fog.VisibleEnemyCount, Fog.LostEnemyCount), FLinearColor(0.94f, 0.97f, 1.0f, 0.98f), FLinearColor::White, false});
 			Lines.Add({FString::Printf(TEXT("G1 蓝队  %d/%d"), G1Alive, G1Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true});
 			Lines.Add({FString::Printf(TEXT("G3 青队  %d/%d"), G3Alive, G3Total), FLinearColor(0.54f, 0.94f, 1.0f, 0.98f), CombatCyan, true});
+			if (G4Total > 0) { Lines.Add({FString::Printf(TEXT("G4 增援  %d/%d"), G4Alive, G4Total), FLinearColor(1.0f, 0.86f, 0.52f, 0.98f), CampGold, true}); }
+			if (G5Total > 0) { Lines.Add({FString::Printf(TEXT("G5 反甲  %d/%d"), G5Alive, G5Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true}); }
+			if (G6Total > 0) { Lines.Add({FString::Printf(TEXT("G6 装甲车  %d/%d"), G6Alive, G6Total), FLinearColor(0.46f, 0.72f, 1.0f, 0.98f), FLinearColor(0.03f, 0.36f, 0.95f, 1.0f), true}); }
 			Lines.Add({FString::Printf(TEXT("G2 红队  可见 %d · 失联 %d  ·  敌方"), VisibleG2, LostG2), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true});
+			if (G7Total > 0 && VisibleG7 + LostG7 > 0) { Lines.Add({FString::Printf(TEXT("G7 装甲车  可见 %d · 失联 %d  ·  敌方"), VisibleG7, LostG7), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true}); }
+			if (G8Total > 0 && VisibleG8 + LostG8 > 0) { Lines.Add({FString::Printf(TEXT("G8  可见 %d · 失联 %d  ·  敌方"), VisibleG8, LostG8), FLinearColor(1.0f, 0.66f, 0.44f, 0.98f), FLinearColor(1.0f, 0.46f, 0.18f, 1.0f), true}); }
+			if (G9Total > 0 && VisibleG9 + LostG9 > 0) { Lines.Add({FString::Printf(TEXT("G9  可见 %d · 失联 %d  ·  敌方"), VisibleG9, LostG9), FLinearColor(1.0f, 0.82f, 0.42f, 0.98f), FLinearColor(1.0f, 0.66f, 0.16f, 1.0f), true}); }
 		}
 		else
 		{
 			Lines.Add({FString::Printf(TEXT("友方 %d/%d    敌方 %d/%d"), Snapshot.FriendlyAlive, Snapshot.FriendlyTotal, Snapshot.EnemyAlive, Snapshot.EnemyTotal), FLinearColor(0.94f, 0.97f, 1.0f, 0.98f), FLinearColor::White, false});
 			Lines.Add({FString::Printf(TEXT("G1 蓝队  %d/%d"), G1Alive, G1Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true});
 			Lines.Add({FString::Printf(TEXT("G3 青队  %d/%d"), G3Alive, G3Total), FLinearColor(0.54f, 0.94f, 1.0f, 0.98f), CombatCyan, true});
+			if (G4Total > 0) { Lines.Add({FString::Printf(TEXT("G4 增援  %d/%d"), G4Alive, G4Total), FLinearColor(1.0f, 0.86f, 0.52f, 0.98f), CampGold, true}); }
+			if (G5Total > 0) { Lines.Add({FString::Printf(TEXT("G5 反甲  %d/%d"), G5Alive, G5Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true}); }
+			if (G6Total > 0) { Lines.Add({FString::Printf(TEXT("G6 装甲车  %d/%d"), G6Alive, G6Total), FLinearColor(0.46f, 0.72f, 1.0f, 0.98f), FLinearColor(0.03f, 0.36f, 0.95f, 1.0f), true}); }
 			Lines.Add({FString::Printf(TEXT("G2 红队  %d/%d  ·  敌方"), G2Alive, G2Total), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true});
+			if (G7Total > 0) { Lines.Add({FString::Printf(TEXT("G7 装甲车  %d/%d  ·  敌方"), G7Alive, G7Total), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true}); }
+			if (G8Total > 0) { Lines.Add({FString::Printf(TEXT("G8  %d/%d  ·  敌方"), G8Alive, G8Total), FLinearColor(1.0f, 0.66f, 0.44f, 0.98f), FLinearColor(1.0f, 0.46f, 0.18f, 1.0f), true}); }
+			if (G9Total > 0) { Lines.Add({FString::Printf(TEXT("G9  %d/%d  ·  敌方"), G9Alive, G9Total), FLinearColor(1.0f, 0.82f, 0.42f, 0.98f), FLinearColor(1.0f, 0.66f, 0.16f, 1.0f), true}); }
 		}
 		const float PanelTextScale = 0.80f * S;
 		float MaxTextW = 0.0f, LineH = 0.0f;
@@ -3590,6 +4143,11 @@ namespace
 		if (CombatSim && CombatSim->IsScenarioStarted())
 		{
 			const FRTSGarrisonSnapshot Garrison = CombatSim->GetGarrisonSnapshot();
+			const FRTSSupplySnapshot Supply = CombatSim->GetSupplySnapshot();
+			if (Supply.bEnabled)
+			{
+				DrawSupplyPanel(HUD, Font, Supply, SelectedGroups, Player, CombatSim, Garrison, Width, Height, S);
+			}
 			if (Garrison.bEnabled)
 			{
 				const FBox2D StatusPanelRect(FVector2D(PanelX, PanelY), FVector2D(PanelX + PanelW, PanelY + PanelH));
@@ -3720,6 +4278,7 @@ void RTSSelectionHUD::DrawCombatHUD(AHUD& HUD, const APlayerController& Player, 
 {
 	GMapLayout = FTacticalMapLayout(); // Hidden/undersized maps must not leave a live input rectangle.
 	GCommandPanelRect = FBox2D(ForceInit);
+	GSupplyPanelRect = FBox2D(ForceInit);
 	EnsureFogLayerDrawn(HUD);
 	UFont* Font = GEngine ? GEngine->GetLargeFont() : nullptr;
 	if (!Font || Width <= 0 || Height <= 0)
@@ -3853,9 +4412,12 @@ void RTSSelectionHUD::DrawCombatHUD(AHUD& HUD, const APlayerController& Player, 
 		HUD.DrawRect(EnergyColor, BarX, BarY + HealthHeight + BarGap, BarWidth * EnergyPct, EnergyHeight);
 	}
 
+	DrawEnemyGroupTags(HUD, Player, Snapshot, Fog, Width, Height, Scale, 190.0f * Scale);
+
 	// 3) Faction counts, group status and a short event feed in a compact top-right panel.
 	DrawCombatCoverPoints(HUD, Player, Snapshot, SelectedGroups, Width, Height, Scale);
-	int32 G1Alive = 0, G1Total = 0, G2Alive = 0, G2Total = 0, G3Alive = 0, G3Total = 0;
+	int32 G1Alive = 0, G1Total = 0, G2Alive = 0, G2Total = 0, G3Alive = 0, G3Total = 0, G4Alive = 0, G4Total = 0;
+	int32 G5Alive = 0, G5Total = 0, G6Alive = 0, G6Total = 0, G7Alive = 0, G7Total = 0, G8Alive = 0, G8Total = 0, G9Alive = 0, G9Total = 0;
 	for (const FRTSCombatUnitSnapshot& Unit : Snapshot.Units)
 	{
 		const FString Key = Unit.GroupKey.ToString();
@@ -3874,15 +4436,40 @@ void RTSSelectionHUD::DrawCombatHUD(AHUD& HUD, const APlayerController& Player, 
 			++G3Total;
 			if (Unit.bAlive) { ++G3Alive; }
 		}
+		else if (Key.EndsWith(TEXT("G4")))
+		{
+			++G4Total;
+			if (Unit.bAlive) { ++G4Alive; }
+		}
+		else if (Key.EndsWith(TEXT("G5")))
+		{
+			++G5Total;
+			if (Unit.bAlive) { ++G5Alive; }
+		}
+		else if (Key.EndsWith(TEXT("G6")))
+		{
+			++G6Total;
+			if (Unit.bAlive) { ++G6Alive; }
+		}
+		else if (Key.EndsWith(TEXT("G7")))
+		{
+			++G7Total;
+			if (Unit.bAlive) { ++G7Alive; }
+		}
+		else if (Key.EndsWith(TEXT("G8")))
+		{
+			++G8Total;
+			if (Unit.bAlive) { ++G8Alive; }
+		}
+		else if (Key.EndsWith(TEXT("G9")))
+		{
+			++G9Total;
+			if (Unit.bAlive) { ++G9Alive; }
+		}
 		else if (Unit.Faction == ERTSCombatFaction::Enemy)
 		{
 			++G2Total;
 			if (Unit.bAlive) { ++G2Alive; }
-		}
-		else
-		{
-			++G3Total;
-			if (Unit.bAlive) { ++G3Alive; }
 		}
 	}
 
@@ -3951,10 +4538,22 @@ void RTSSelectionHUD::DrawCombatHUD(AHUD& HUD, const APlayerController& Player, 
 		}
 		const int32 VisibleG2 = FogGroupCount(Fog.VisibleByGroup, TEXT("G2"));
 		const int32 LostG2 = FogGroupCount(Fog.LostByGroup, TEXT("G2"));
+		const int32 VisibleG7 = FogGroupCount(Fog.VisibleByGroup, TEXT("G7"));
+		const int32 LostG7 = FogGroupCount(Fog.LostByGroup, TEXT("G7"));
+		const int32 VisibleG8 = FogGroupCount(Fog.VisibleByGroup, TEXT("G8"));
+		const int32 LostG8 = FogGroupCount(Fog.LostByGroup, TEXT("G8"));
+		const int32 VisibleG9 = FogGroupCount(Fog.VisibleByGroup, TEXT("G9"));
+		const int32 LostG9 = FogGroupCount(Fog.LostByGroup, TEXT("G9"));
 		AddLine(FString::Printf(TEXT("友方 %d/%d    敌方 可见 %d · 失联 %d"), Snapshot.FriendlyAlive, Snapshot.FriendlyTotal, Fog.VisibleEnemyCount, Fog.LostEnemyCount), FLinearColor(0.94f, 0.97f, 1.0f, 0.98f), FLinearColor::White, false);
 		AddLine(FString::Printf(TEXT("G1 蓝队  %d/%d"), G1Alive, G1Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true);
 		AddLine(FString::Printf(TEXT("G3 青队  %d/%d"), G3Alive, G3Total), FLinearColor(0.54f, 0.94f, 1.0f, 0.98f), CombatCyan, true);
+		if (G4Total > 0) { AddLine(FString::Printf(TEXT("G4 增援  %d/%d"), G4Alive, G4Total), FLinearColor(1.0f, 0.86f, 0.52f, 0.98f), FLinearColor(1.0f, 0.76f, 0.34f), true); }
+		if (G5Total > 0) { AddLine(FString::Printf(TEXT("G5 反甲  %d/%d"), G5Alive, G5Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true); }
+		if (G6Total > 0) { AddLine(FString::Printf(TEXT("G6 装甲车  %d/%d"), G6Alive, G6Total), FLinearColor(0.46f, 0.72f, 1.0f, 0.98f), FLinearColor(0.03f, 0.36f, 0.95f, 1.0f), true); }
 		AddLine(FString::Printf(TEXT("G2 红队  可见 %d · 失联 %d  ·  敌方"), VisibleG2, LostG2), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true);
+		if (G7Total > 0 && VisibleG7 + LostG7 > 0) { AddLine(FString::Printf(TEXT("G7 装甲车  可见 %d · 失联 %d  ·  敌方"), VisibleG7, LostG7), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true); }
+		if (G8Total > 0 && VisibleG8 + LostG8 > 0) { AddLine(FString::Printf(TEXT("G8  可见 %d · 失联 %d  ·  敌方"), VisibleG8, LostG8), FLinearColor(1.0f, 0.66f, 0.44f, 0.98f), FLinearColor(1.0f, 0.46f, 0.18f, 1.0f), true); }
+		if (G9Total > 0 && VisibleG9 + LostG9 > 0) { AddLine(FString::Printf(TEXT("G9  可见 %d · 失联 %d  ·  敌方"), VisibleG9, LostG9), FLinearColor(1.0f, 0.82f, 0.42f, 0.98f), FLinearColor(1.0f, 0.66f, 0.16f, 1.0f), true); }
 		AddLine(FString::Printf(TEXT("可见交火 %d 对  ·  友方最低能量 %d%%"), VisiblePairs.Num(), FriendlyMinEnergy), FLinearColor(0.86f, 0.92f, 0.96f, 0.96f), FLinearColor::White, false);
 	}
 	else
@@ -3962,7 +4561,13 @@ void RTSSelectionHUD::DrawCombatHUD(AHUD& HUD, const APlayerController& Player, 
 		AddLine(FString::Printf(TEXT("友方 %d/%d    敌方 %d/%d"), Snapshot.FriendlyAlive, Snapshot.FriendlyTotal, Snapshot.EnemyAlive, Snapshot.EnemyTotal), FLinearColor(0.94f, 0.97f, 1.0f, 0.98f), FLinearColor::White, false);
 		AddLine(FString::Printf(TEXT("G1 蓝队  %d/%d"), G1Alive, G1Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true);
 		AddLine(FString::Printf(TEXT("G3 青队  %d/%d"), G3Alive, G3Total), FLinearColor(0.54f, 0.94f, 1.0f, 0.98f), CombatCyan, true);
+		if (G4Total > 0) { AddLine(FString::Printf(TEXT("G4 增援  %d/%d"), G4Alive, G4Total), FLinearColor(1.0f, 0.86f, 0.52f, 0.98f), FLinearColor(1.0f, 0.76f, 0.34f), true); }
+		if (G5Total > 0) { AddLine(FString::Printf(TEXT("G5 反甲  %d/%d"), G5Alive, G5Total), FLinearColor(0.56f, 0.78f, 1.0f, 0.98f), CombatBlue, true); }
+		if (G6Total > 0) { AddLine(FString::Printf(TEXT("G6 装甲车  %d/%d"), G6Alive, G6Total), FLinearColor(0.46f, 0.72f, 1.0f, 0.98f), FLinearColor(0.03f, 0.36f, 0.95f, 1.0f), true); }
 		AddLine(FString::Printf(TEXT("G2 红队  %d/%d  ·  敌方"), G2Alive, G2Total), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true);
+		if (G7Total > 0) { AddLine(FString::Printf(TEXT("G7 装甲车  %d/%d  ·  敌方"), G7Alive, G7Total), FLinearColor(1.0f, 0.62f, 0.56f, 0.98f), CombatRed, true); }
+		if (G8Total > 0) { AddLine(FString::Printf(TEXT("G8  %d/%d  ·  敌方"), G8Alive, G8Total), FLinearColor(1.0f, 0.66f, 0.44f, 0.98f), FLinearColor(1.0f, 0.46f, 0.18f, 1.0f), true); }
+		if (G9Total > 0) { AddLine(FString::Printf(TEXT("G9  %d/%d  ·  敌方"), G9Alive, G9Total), FLinearColor(1.0f, 0.82f, 0.42f, 0.98f), FLinearColor(1.0f, 0.66f, 0.16f, 1.0f), true); }
 		AddLine(FString::Printf(TEXT("交火 %d 对  ·  射击 %d  ·  伤害 %.0f"), Snapshot.ActiveEngagements, Snapshot.TotalShotsFired, Snapshot.TotalDamageApplied), FLinearColor(0.86f, 0.92f, 0.96f, 0.96f), FLinearColor::White, false);
 		AddLine(FString::Printf(TEXT("最低能量 %.0f%%  ·  掩体阻断 %d 对"), Snapshot.MinEnergyObserved, Snapshot.OccludedEnemyPairs), FLinearColor(0.80f, 0.88f, 0.94f, 0.94f), FLinearColor::White, false);
 	}
